@@ -14,6 +14,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import sysconfig
 import tempfile
 import threading
 import urllib.parse
@@ -165,6 +166,17 @@ def _get_or_start_host() -> Any:
 
         _ensure_standard_path()
         os.environ.setdefault("AGENT_SANDBOX_UNENFORCED_OK", "true")
+        if not os.environ.get("COMFY_BIN"):
+            scripts_dir = sysconfig.get_path("scripts") or ""
+            for cli_name in ("comfy-cli-slim", "comfy"):
+                cand = os.path.join(scripts_dir, cli_name) if scripts_dir else ""
+                if cand and os.path.isfile(cand):
+                    os.environ["COMFY_BIN"] = cand
+                    break
+                found = shutil.which(cli_name)
+                if found:
+                    os.environ["COMFY_BIN"] = found
+                    break
         comfy_path = _resolve_comfy_path()
         comfy_port = _resolve_comfy_port()
         comfy_url = f"http://127.0.0.1:{comfy_port}"
