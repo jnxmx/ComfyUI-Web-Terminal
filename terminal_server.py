@@ -729,6 +729,17 @@ def _safe_add_route(app: web.Application, method: str, path: str, handler) -> No
 
 async def _on_shutdown(_app: web.Application) -> None:
     manager.shutdown_all()
+    if agent_relay is not None:
+        agent_relay.shutdown()
+
+
+try:
+    from . import agent_relay  # type: ignore
+except Exception:
+    try:
+        import agent_relay  # type: ignore
+    except Exception:
+        agent_relay = None  # type: ignore
 
 
 async def api_terminal_exec(request: web.Request) -> web.Response:
@@ -821,5 +832,10 @@ def setup(app: web.Application) -> None:
     _safe_add_route(app, "POST", "/api/terminal/sessions/{session_id}/restart", api_session_restart)
     _safe_add_route(app, "DELETE", "/api/terminal/sessions/{session_id}", api_session_delete)
     _safe_add_route(app, "POST", "/api/terminal/exec", api_terminal_exec)
+    if agent_relay is not None:
+        try:
+            agent_relay.setup(app)
+        except Exception as exc:
+            logger.warning("Failed to initialize agent_relay: %s", exc)
     if _on_shutdown not in app.on_shutdown:
         app.on_shutdown.append(_on_shutdown)
