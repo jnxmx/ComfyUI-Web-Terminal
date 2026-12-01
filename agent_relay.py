@@ -22,7 +22,7 @@ from typing import Any, Optional
 from aiohttp import web
 from multidict import CIMultiDict
 
-RELAY_VERSION = "2"
+RELAY_VERSION = "3"
 RELAY_PREFIX = "/__rp_pod_agent"
 KEY_HEADER = "X-RP-Pod-Agent-Key"
 KEY_FILENAME = ".rp_pod_agent.key"
@@ -164,6 +164,7 @@ def _get_or_start_host() -> Any:
             return None
 
         _ensure_standard_path()
+        os.environ.setdefault("AGENT_SANDBOX_UNENFORCED_OK", "true")
         comfy_path = _resolve_comfy_path()
         comfy_port = _resolve_comfy_port()
         comfy_url = f"http://127.0.0.1:{comfy_port}"
