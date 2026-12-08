@@ -1,0 +1,1367 @@
+"""Pod-side native comfy-agent loopback gate, cloud LLM MITM tunnel, and chat-only sync."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import functools
+import hmac
+import json
+import logging
+import os
+import secrets
+import shutil
+import sqlite3
+import ssl
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from aiohttp import WSMsgType, web
+from multidict import CIMultiDict
+
+logger = logging.getLogger("ComfyUI-Web-Terminal.pod_agent_tunnel")
+
+TUNNEL_VERSION = "1"
+AGENT_KEY_HEADER = "X-RP-Agent-Key"
+DEFAULT_AGENT_DIR = Path("/workspace/ComfyUI/user/__agent")
+KEY_FILENAME = ".rp_agent_key"
+
+AGENT_ROUTE_PREFIXES = ("/api/agent", "/api/workflows")
+_FORWARDED_HEADER_KEYS = frozenset(
+    {"forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"}
+)
+_LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_INTERCEPTED_CLOUD_HOSTS = frozenset({"cloud.comfy.org", "api.comfy.org"})
+
+CHAT_SYNC_TABLES = ("agent_threads", "agent_messages", "agent_tool_calls", "agent_asks")
+
+
+def _is_agent_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in AGENT_ROUTE_PREFIXES)
+
+
+def _host_without_port(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+def _default_agent_dir() -> Path:
+    try:
+        import folder_paths  # type: ignore
+
+        base = folder_paths.get_system_user_directory("agent")
+        if base:
+            return Path(base)
+    except Exception:
+        pass
+    env_dir = os.environ.get("AGENT_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    if DEFAULT_AGENT_DIR.parent.exists():
+        return DEFAULT_AGENT_DIR
+    return Path.cwd() / "user" / "__agent"
+
+
+def ensure_agent_key(agent_dir: Optional[Path] = None) -> str:
+    """Return or create the per-pod shared secret key for agent & tunnel routes."""
+    base = agent_dir or _default_agent_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    key_path = base / KEY_FILENAME
+    try:
+        existing = key_path.read_text(encoding="utf-8").strip()
+        if len(existing) >= 24:
+            return existing
+    except OSError:
+        pass
+    key = secrets.token_urlsafe(32)
+    fd, tmp_name = tempfile.mkstemp(prefix=".rp_key.", dir=str(base))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(key + "\n")
+        if os.name == "posix":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, key_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return key
+
+
+def _find_comfy_bin() -> Optional[str]:
+    scripts_dir = sysconfig.get_path("scripts") or ""
+    exe = ".exe" if os.name == "nt" else ""
+    candidates: list[str] = []
+    if scripts_dir:
+        candidates.extend(
+            [
+                os.path.join(scripts_dir, "comfy-cli-slim" + exe),
+                os.path.join(scripts_dir, "comfy" + exe),
+            ]
+        )
+    py_bin = os.path.dirname(sys.executable)
+    if py_bin and py_bin != scripts_dir:
+        candidates.extend(
+            [
+                os.path.join(py_bin, "comfy-cli-slim" + exe),
+                os.path.join(py_bin, "comfy" + exe),
+            ]
+        )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return shutil.which("comfy-cli-slim") or shutil.which("comfy")
+
+
+def generate_ephemeral_certs(cert_dir: Path) -> tuple[Path, Path, Path]:
+    """Generate a local Root CA and leaf certificate for cloud.comfy.org / api.comfy.org."""
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_key = cert_dir / "ca.key"
+    ca_pem = cert_dir / "ca.pem"
+    leaf_key = cert_dir / "leaf.key"
+    leaf_csr = cert_dir / "leaf.csr"
+    leaf_pem = cert_dir / "leaf.pem"
+    ext_cfg = cert_dir / "ext.cnf"
+
+    if ca_pem.is_file() and leaf_pem.is_file() and leaf_key.is_file():
+        return ca_pem, leaf_pem, leaf_key
+
+    ext_cfg.write_text(
+        "[req]\n"
+        "distinguished_name=dn\n"
+        "prompt=no\n"
+        "[dn]\n"
+        "CN=cloud.comfy.org\n"
+        "[v3_ca]\n"
+        "subjectKeyIdentifier=hash\n"
+        "authorityKeyIdentifier=keyid:always,issuer\n"
+        "basicConstraints=critical,CA:TRUE\n"
+        "keyUsage=critical,digitalSignature,cRLSign,keyCertSign\n"
+        "[v3_leaf]\n"
+        "basicConstraints=CA:FALSE\n"
+        "keyUsage=critical,digitalSignature,keyEncipherment\n"
+        "extendedKeyUsage=serverAuth\n"
+        "subjectAltName=DNS:cloud.comfy.org,DNS:api.comfy.org\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        ["openssl", "genrsa", "-out", str(ca_key), "2048"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-new",
+            "-nodes",
+            "-key",
+            str(ca_key),
+            "-sha256",
+            "-days",
+            "30",
+            "-subj",
+            "/CN=RunPod-Desktop Agent CA",
+            "-config",
+            str(ext_cfg),
+            "-extensions",
+            "v3_ca",
+            "-out",
+            str(ca_pem),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["openssl", "genrsa", "-out", str(leaf_key), "2048"],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-new",
+            "-key",
+            str(leaf_key),
+            "-config",
+            str(ext_cfg),
+            "-out",
+            str(leaf_csr),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        [
+            "openssl",
+            "x509",
+            "-req",
+            "-in",
+            str(leaf_csr),
+            "-CA",
+            str(ca_pem),
+            "-CAkey",
+            str(ca_key),
+            "-CAcreateserial",
+            "-out",
+            str(leaf_pem),
+            "-days",
+            "30",
+            "-sha256",
+            "-extfile",
+            str(ext_cfg),
+            "-extensions",
+            "v3_leaf",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if os.name == "posix":
+        os.chmod(ca_key, 0o600)
+        os.chmod(leaf_key, 0o600)
+    return ca_pem, leaf_pem, leaf_key
+
+
+def _build_ca_bundle(ca_pem: Path, cert_dir: Path) -> Path:
+    """Build a combined CA bundle containing both the system CAs and our ephemeral MITM CA."""
+    bundle_path = cert_dir / "ca_bundle.pem"
+    chunks: list[bytes] = []
+    seen: set[str] = set()
+    candidates = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/cert.pem",
+        ssl.get_default_verify_paths().cafile or "",
+    ]
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        p = Path(cand)
+        if p.is_file():
+            with contextlib.suppress(OSError):
+                chunks.append(p.read_bytes())
+                break
+    chunks.append(ca_pem.read_bytes())
+    bundle_path.write_bytes(b"\n".join(chunks) + b"\n")
+    return bundle_path
+
+
+class TunnelHub:
+    """Bridges incoming /v1/messages calls on the MITM proxy with the Desktop WS tunnel."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._main_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._ws: Optional[web.WebSocketResponse] = None
+        self._passthrough: bool = False
+        self._pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = {}
+
+    @property
+    def passthrough(self) -> bool:
+        with self._lock:
+            return self._passthrough
+
+    def set_passthrough(self, enabled: bool) -> None:
+        with self._lock:
+            self._passthrough = bool(enabled)
+
+    @property
+    def is_connected(self) -> bool:
+        with self._lock:
+            return self._ws is not None and not self._ws.closed and self._main_loop is not None
+
+    def register_ws(self, loop: asyncio.AbstractEventLoop, ws: web.WebSocketResponse) -> Optional[web.WebSocketResponse]:
+        with self._lock:
+            old = self._ws
+            self._main_loop = loop
+            self._ws = ws
+            return old if old is not ws else None
+
+    def unregister_ws(self, ws: web.WebSocketResponse) -> None:
+        pending_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        with self._lock:
+            if self._ws is ws:
+                self._ws = None
+                pending_items = list(self._pending.values())
+                self._pending.clear()
+        for p_loop, queue in pending_items:
+            with contextlib.suppress(Exception):
+                p_loop.call_soon_threadsafe(
+                    queue.put_nowait,
+                    {"type": "llm_error", "status": 503, "message": "Desktop LLM tunnel disconnected"},
+                )
+
+    def start_request(
+        self,
+        mitm_loop: asyncio.AbstractEventLoop,
+        payload: dict[str, Any],
+    ) -> tuple[str, asyncio.Queue[dict[str, Any]]]:
+        req_id = uuid.uuid4().hex
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        with self._lock:
+            ws = self._ws
+            main_loop = self._main_loop
+            if ws is None or ws.closed or main_loop is None:
+                raise RuntimeError("RunPod-Desktop LLM tunnel is not connected")
+            self._pending[req_id] = (mitm_loop, queue)
+
+        async def _send() -> None:
+            if ws.closed:
+                raise RuntimeError("WebSocket closed")
+            await ws.send_str(json.dumps({"type": "llm_request", "id": req_id, "payload": payload}))
+
+        fut = asyncio.run_coroutine_threadsafe(_send(), main_loop)
+        try:
+            fut.result(timeout=5.0)
+        except Exception as exc:
+            with self._lock:
+                self._pending.pop(req_id, None)
+            raise RuntimeError(f"Failed to send request over LLM tunnel: {exc}") from exc
+        return req_id, queue
+
+    def cancel_request(self, req_id: str) -> None:
+        with self._lock:
+            self._pending.pop(req_id, None)
+            ws = self._ws
+            main_loop = self._main_loop
+        if ws is not None and not ws.closed and main_loop is not None:
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(
+                    ws.send_str(json.dumps({"type": "llm_cancel", "id": req_id})),
+                    main_loop,
+                )
+
+    def dispatch_ws_frame(self, frame: dict[str, Any]) -> None:
+        req_id = str(frame.get("id") or "")
+        if not req_id:
+            return
+        with self._lock:
+            entry = self._pending.get(req_id)
+            if frame.get("type") in ("llm_done", "llm_error"):
+                self._pending.pop(req_id, None)
+        if entry is None:
+            return
+        p_loop, queue = entry
+        with contextlib.suppress(Exception):
+            p_loop.call_soon_threadsafe(queue.put_nowait, frame)
+
+
+class CloudMITMProxy:
+    """Loopback HTTP CONNECT proxy intercepting only cloud.comfy.org / api.comfy.org."""
+
+    def __init__(
+        self,
+        hub: TunnelHub,
+        cert_dir: Path,
+        *,
+        user_profile: Optional[dict[str, Any]] = None,
+    ) -> None:
+        self.hub = hub
+        self.cert_dir = cert_dir
+        self.user_profile = user_profile or {
+            "id": "local-user",
+            "user_id": "local-user",
+            "uid": "local-user",
+            "email": "agent@local.pod",
+            "name": "Cloud Agent",
+            "workspace_id": "w-cloud-agent",
+        }
+        self.ca_pem, self.leaf_pem, self.leaf_key = generate_ephemeral_certs(cert_dir)
+        self.ca_bundle_pem = _build_ca_bundle(self.ca_pem, cert_dir)
+        self.port: int = 0
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._thread: Optional[threading.Thread] = None
+        self._server: Optional[asyncio.AbstractServer] = None
+        self._client_tasks: set[asyncio.Task[Any]] = set()
+        self._ready = threading.Event()
+        self._start_error: Optional[BaseException] = None
+
+    def start(self) -> int:
+        if self._thread is not None and self._thread.is_alive():
+            self._ready.wait(timeout=10.0)
+            return self.port
+        self._ready.clear()
+        self._start_error = None
+        self._thread = threading.Thread(target=self._run_loop, name="rp-cloud-mitm", daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout=10.0):
+            raise TimeoutError("Timed out starting CloudMITMProxy")
+        if self._start_error is not None:
+            raise RuntimeError(f"CloudMITMProxy failed to start: {self._start_error}") from self._start_error
+        return self.port
+
+    def stop(self) -> None:
+        loop = self._loop
+        srv = self._server
+        if loop is not None and not loop.is_closed():
+            def _shutdown() -> None:
+                if srv is not None:
+                    srv.close()
+                for task in list(self._client_tasks):
+                    task.cancel()
+                loop.stop()
+
+            with contextlib.suppress(Exception):
+                loop.call_soon_threadsafe(_shutdown)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        self._thread = None
+        self._server = None
+        self._loop = None
+
+    def _run_loop(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_ctx.load_cert_chain(certfile=str(self.leaf_pem), keyfile=str(self.leaf_key))
+            ssl_ctx.set_alpn_protocols(["http/1.1"])
+
+            async def _bind() -> asyncio.AbstractServer:
+                srv = await asyncio.start_server(
+                    lambda r, w: self._handle_client(r, w, ssl_ctx),
+                    host="127.0.0.1",
+                    port=0,
+                )
+                return srv
+
+            self._server = loop.run_until_complete(_bind())
+            sock = self._server.sockets[0]
+            self.port = int(sock.getsockname()[1])
+        except BaseException as exc:
+            self._start_error = exc
+            self._ready.set()
+            loop.close()
+            return
+        self._ready.set()
+        try:
+            loop.run_forever()
+        finally:
+            for task in list(self._client_tasks):
+                task.cancel()
+            pending = [t for t in self._client_tasks if not t.done()]
+            if pending:
+                with contextlib.suppress(Exception):
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            with contextlib.suppress(Exception):
+                if self._server is not None:
+                    self._server.close()
+                    loop.run_until_complete(self._server.wait_closed())
+            loop.close()
+
+    async def _handle_client(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        ssl_ctx: ssl.SSLContext,
+    ) -> None:
+        cur_task = asyncio.current_task()
+        if cur_task is not None:
+            self._client_tasks.add(cur_task)
+        try:
+            raw_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
+            if not raw_line:
+                writer.close()
+                return
+            first_line = raw_line.decode("latin-1").strip()
+            parts = first_line.split(" ", 2)
+            if len(parts) < 2 or parts[0].upper() != "CONNECT":
+                writer.write(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
+
+            # Drain CONNECT headers
+            while True:
+                hdr = await asyncio.wait_for(reader.readline(), timeout=10.0)
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+
+            target = parts[1].strip()
+            if target.startswith("["):
+                host = target[1 : target.find("]")]
+                port = int(target.rsplit(":", 1)[1]) if "]:" in target else 443
+            elif ":" in target:
+                host, raw_port = target.rsplit(":", 1)
+                port = int(raw_port)
+            else:
+                host, port = target, 443
+
+            host_lower = host.strip().lower()
+            if host_lower in _INTERCEPTED_CLOUD_HOSTS and not self.hub.passthrough:
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await writer.drain()
+                await self._serve_mitm_tls(reader, writer, ssl_ctx, host_lower)
+                return
+
+            # Pass-through tunnel for non-Comfy-Cloud hosts
+            try:
+                up_reader, up_writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=15.0)
+            except Exception:
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
+
+            writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            await writer.drain()
+
+            async def _pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+                try:
+                    while True:
+                        chunk = await src.read(65536)
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        await dst.drain()
+                except Exception:
+                    pass
+                finally:
+                    with contextlib.suppress(Exception):
+                        dst.close()
+
+            await asyncio.gather(_pipe(reader, up_writer), _pipe(up_reader, writer), return_exceptions=True)
+        except Exception:
+            with contextlib.suppress(Exception):
+                writer.close()
+        finally:
+            if cur_task is not None:
+                self._client_tasks.discard(cur_task)
+
+    async def _serve_mitm_tls(
+        self,
+        raw_reader: asyncio.StreamReader,
+        raw_writer: asyncio.StreamWriter,
+        ssl_ctx: ssl.SSLContext,
+        target_host: str,
+    ) -> None:
+        loop = asyncio.get_running_loop()
+        transport = raw_writer.transport
+        protocol = raw_writer._protocol  # type: ignore[attr-defined]
+        tls_transport = await loop.start_tls(
+            transport,
+            protocol,
+            ssl_ctx,
+            server_side=True,
+        )
+        # Rebind StreamReader/StreamWriter to the upgraded TLS transport
+        reader = asyncio.StreamReader()
+        tls_protocol = asyncio.StreamReaderProtocol(reader)
+        tls_transport.set_protocol(tls_protocol)
+        tls_protocol.connection_made(tls_transport)
+        if getattr(raw_reader, "_buffer", None):
+            leftover = bytes(raw_reader._buffer)
+            raw_reader._buffer.clear()
+            tls_protocol.data_received(leftover)
+        writer = asyncio.StreamWriter(tls_transport, tls_protocol, reader, loop)
+
+        try:
+            while True:
+                req = await self._read_http_request(reader)
+                if req is None:
+                    break
+                method, path, headers, body = req
+                keep_alive = headers.get("connection", "").lower() != "close"
+                close_after = await self._dispatch_cloud_http(writer, target_host, method, path, headers, body, keep_alive)
+                if close_after or not keep_alive:
+                    break
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    async def _read_http_request(
+        self, reader: asyncio.StreamReader
+    ) -> Optional[tuple[str, str, dict[str, str], bytes]]:
+        req_line = await reader.readline()
+        if not req_line:
+            return None
+        line_str = req_line.decode("latin-1").strip()
+        while line_str == "":
+            req_line = await reader.readline()
+            if not req_line:
+                return None
+            line_str = req_line.decode("latin-1").strip()
+        parts = line_str.split(" ", 2)
+        if len(parts) < 2:
+            return None
+        method = parts[0].upper()
+        path = parts[1]
+        headers: dict[str, str] = {}
+        while True:
+            hline = await reader.readline()
+            if not hline or hline in (b"\r\n", b"\n"):
+                break
+            decoded = hline.decode("latin-1").rstrip("\r\n")
+            if ":" in decoded:
+                k, v = decoded.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+
+        body = b""
+        if headers.get("transfer-encoding", "").lower() == "chunked":
+            chunks: list[bytes] = []
+            while True:
+                size_line = await reader.readline()
+                if not size_line:
+                    break
+                size_str = size_line.decode("latin-1").strip().split(";", 1)[0]
+                if not size_str:
+                    continue
+                size = int(size_str, 16)
+                if size == 0:
+                    # consume trailing CRLF / trailers
+                    while True:
+                        tr = await reader.readline()
+                        if not tr or tr in (b"\r\n", b"\n"):
+                            break
+                    break
+                chunks.append(await reader.readexactly(size))
+                await reader.readline()  # CRLF after chunk
+            body = b"".join(chunks)
+        elif "content-length" in headers:
+            clen = int(headers["content-length"] or "0")
+            if clen > 0:
+                body = await reader.readexactly(clen)
+        return method, path, headers, body
+
+    async def _write_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        payload: Any,
+        keep_alive: bool,
+    ) -> bool:
+        raw = json.dumps(payload).encode("utf-8")
+        conn = "keep-alive" if keep_alive else "close"
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(raw)}\r\n"
+            f"Connection: {conn}\r\n\r\n"
+        ).encode("latin-1")
+        writer.write(head + raw)
+        await writer.drain()
+        return not keep_alive
+
+    async def _dispatch_cloud_http(
+        self,
+        writer: asyncio.StreamWriter,
+        target_host: str,
+        method: str,
+        path_qs: str,
+        headers: dict[str, str],
+        body: bytes,
+        keep_alive: bool,
+    ) -> bool:
+        path = path_qs.split("?", 1)[0]
+
+        if method == "GET" and path == "/api/user":
+            return await self._write_json(writer, 200, "OK", self.user_profile, keep_alive)
+
+        if method == "GET" and path == "/api/billing/balance":
+            return await self._write_json(
+                writer,
+                200,
+                "OK",
+                {
+                    "amount_micros": 999999000000,
+                    "amount_cents": 99999900,
+                    "effective_balance_micros": 999999000000,
+                    "effective_balance_cents": 99999900,
+                    "effective_balance_authoritative": True,
+                    "currency": "usd",
+                },
+                keep_alive,
+            )
+
+        if method == "GET" and path == "/api/billing/status":
+            return await self._write_json(
+                writer,
+                200,
+                "OK",
+                {
+                    "subscription_state": "ACTIVE",
+                    "subscription_tier": "PRO",
+                    "is_active": True,
+                },
+                keep_alive,
+            )
+
+        if method == "POST" and path.endswith("/v1/admit"):
+            return await self._write_json(writer, 200, "OK", {}, keep_alive)
+
+        if method == "POST" and (path == "/api/agent/llm/v1/messages" or path.endswith("/v1/messages")):
+            return await self._handle_llm_messages(writer, body, keep_alive)
+
+        # Telemetry / OTLP / other non-critical cloud endpoints
+        return await self._write_json(writer, 200, "OK", {}, keep_alive)
+
+    async def _handle_llm_messages(
+        self,
+        writer: asyncio.StreamWriter,
+        body: bytes,
+        keep_alive: bool,
+    ) -> bool:
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else {}
+        except Exception as exc:
+            return await self._write_json(
+                writer,
+                400,
+                "Bad Request",
+                {"type": "error", "error": {"type": "invalid_request_error", "message": f"Invalid JSON: {exc}"}},
+                keep_alive,
+            )
+
+        mitm_loop = asyncio.get_running_loop()
+        try:
+            req_id, queue = self.hub.start_request(mitm_loop, payload)
+        except Exception as exc:
+            return await self._write_json(
+                writer,
+                503,
+                "Service Unavailable",
+                {"type": "error", "error": {"type": "api_error", "message": str(exc)}},
+                keep_alive,
+            )
+
+        stream_mode = bool(payload.get("stream", True))
+        if stream_mode:
+            head = (
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Cache-Control: no-cache\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: keep-alive\r\n\r\n"
+            ).encode("latin-1")
+            writer.write(head)
+            await writer.drain()
+            try:
+                while True:
+                    frame = await queue.get()
+                    ftype = frame.get("type")
+                    if ftype == "llm_sse_chunk":
+                        data = str(frame.get("data") or "").encode("utf-8")
+                        if data:
+                            writer.write(f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n")
+                            await writer.drain()
+                    elif ftype == "llm_done":
+                        writer.write(b"0\r\n\r\n")
+                        await writer.drain()
+                        return not keep_alive
+                    elif ftype == "llm_error":
+                        msg = str(frame.get("message") or "LLM backend error")
+                        err_sse = (
+                            f"event: error\ndata: {json.dumps({'type': 'error', 'error': {'type': 'api_error', 'message': msg}})}\n\n"
+                        ).encode("utf-8")
+                        writer.write(f"{len(err_sse):x}\r\n".encode("ascii") + err_sse + b"\r\n0\r\n\r\n")
+                        await writer.drain()
+                        return True
+            except Exception:
+                self.hub.cancel_request(req_id)
+                return True
+
+        # Non-streaming response (e.g. background title generation)
+        try:
+            chunks: list[str] = []
+            while True:
+                frame = await queue.get()
+                ftype = frame.get("type")
+                if ftype == "llm_json":
+                    return await self._write_json(writer, 200, "OK", frame.get("body") or {}, keep_alive)
+                if ftype == "llm_sse_chunk":
+                    chunks.append(str(frame.get("data") or ""))
+                elif ftype == "llm_done":
+                    assembled = _sse_to_message_json("".join(chunks), model=str(payload.get("model") or "desktop"))
+                    return await self._write_json(writer, 200, "OK", assembled, keep_alive)
+                elif ftype == "llm_error":
+                    status = int(frame.get("status") or 502)
+                    msg = str(frame.get("message") or "LLM backend error")
+                    return await self._write_json(
+                        writer,
+                        status,
+                        "Error",
+                        {"type": "error", "error": {"type": "api_error", "message": msg}},
+                        keep_alive,
+                    )
+        except Exception:
+            self.hub.cancel_request(req_id)
+            return True
+
+
+def _sse_to_message_json(sse_text: str, *, model: str = "desktop") -> dict[str, Any]:
+    """Assemble Anthropic SSE stream into a single non-streaming Message JSON object."""
+    msg_id = f"msg_{uuid.uuid4().hex[:20]}"
+    blocks: dict[int, dict[str, Any]] = {}
+    stop_reason = "end_turn"
+    usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0}
+    for raw_block in sse_text.split("\n\n"):
+        data_lines = [ln[5:].lstrip() for ln in raw_block.splitlines() if ln.startswith("data:")]
+        if not data_lines:
+            continue
+        try:
+            ev = json.loads("\n".join(data_lines))
+        except Exception:
+            continue
+        etype = ev.get("type")
+        if etype == "message_start" and isinstance(ev.get("message"), dict):
+            msg_id = ev["message"].get("id") or msg_id
+            model = ev["message"].get("model") or model
+        elif etype == "content_block_start":
+            idx = int(ev.get("index", 0))
+            cb = ev.get("content_block") or {}
+            if cb.get("type") == "tool_use":
+                blocks[idx] = {"type": "tool_use", "id": cb.get("id"), "name": cb.get("name"), "_raw": ""}
+            else:
+                blocks[idx] = {"type": "text", "text": cb.get("text") or ""}
+        elif etype == "content_block_delta":
+            idx = int(ev.get("index", 0))
+            delta = ev.get("delta") or {}
+            if idx in blocks:
+                if delta.get("type") == "text_delta":
+                    blocks[idx]["text"] = blocks[idx].get("text", "") + str(delta.get("text") or "")
+                elif delta.get("type") == "input_json_delta":
+                    blocks[idx]["_raw"] = blocks[idx].get("_raw", "") + str(delta.get("partial_json") or "")
+        elif etype == "message_delta":
+            if isinstance(ev.get("delta"), dict) and ev["delta"].get("stop_reason"):
+                stop_reason = ev["delta"]["stop_reason"]
+            if isinstance(ev.get("usage"), dict):
+                usage.update(ev["usage"])
+
+    content = []
+    for idx in sorted(blocks):
+        b = blocks[idx]
+        if b["type"] == "tool_use":
+            try:
+                parsed_in = json.loads(b.get("_raw") or "{}")
+            except Exception:
+                parsed_in = {}
+            content.append({"type": "tool_use", "id": b["id"], "name": b["name"], "input": parsed_in})
+        else:
+            content.append({"type": "text", "text": b.get("text", "")})
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": usage,
+    }
+
+
+def _row_to_json_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """Convert a SQLite row into a JSON-serializable dict (converting BLOB bytes safely)."""
+    out: dict[str, Any] = {}
+    for key in row.keys():
+        val = row[key]
+        if isinstance(val, (bytes, bytearray, memoryview)):
+            raw = bytes(val)
+            try:
+                out[key] = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                out[key] = {"__rp_b64__": base64.b64encode(raw).decode("ascii")}
+        else:
+            out[key] = val
+    return out
+
+
+def _restore_row_value(val: Any) -> Any:
+    """Restore base64-wrapped binary BLOB values before SQLite insertion."""
+    if isinstance(val, dict) and set(val.keys()) == {"__rp_b64__"} and isinstance(val["__rp_b64__"], str):
+        return base64.b64decode(val["__rp_b64__"].encode("ascii"))
+    return val
+
+
+def read_chat_sync_snapshot(db_path: Path) -> dict[str, Any]:
+    """Read only finalized chat-history rows from agent.db (never CRDT workflow tables)."""
+    result: dict[str, Any] = {t: [] for t in CHAT_SYNC_TABLES}
+    if not db_path.is_file():
+        return result
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        existing_tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "agent_threads" in existing_tables:
+            result["agent_threads"] = [
+                _row_to_json_dict(r) for r in conn.execute("SELECT * FROM agent_threads").fetchall()
+            ]
+        if "agent_messages" in existing_tables:
+            result["agent_messages"] = [
+                _row_to_json_dict(r)
+                for r in conn.execute("SELECT * FROM agent_messages WHERE status != 'streaming'").fetchall()
+            ]
+        if "agent_tool_calls" in existing_tables:
+            result["agent_tool_calls"] = [
+                _row_to_json_dict(r)
+                for r in conn.execute(
+                    "SELECT tc.* FROM agent_tool_calls tc "
+                    "JOIN agent_messages m ON tc.message_id = m.id "
+                    "WHERE m.status != 'streaming'"
+                ).fetchall()
+            ]
+        if "agent_asks" in existing_tables:
+            result["agent_asks"] = [
+                _row_to_json_dict(r)
+                for r in conn.execute(
+                    "SELECT a.* FROM agent_asks a "
+                    "JOIN agent_messages m ON a.message_id = m.id "
+                    "WHERE m.status != 'streaming'"
+                ).fetchall()
+            ]
+    finally:
+        conn.close()
+    return result
+
+
+def _ensure_chat_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS "agent_threads" (
+         "id" text NOT NULL PRIMARY KEY,
+         "workspace_id" text NOT NULL,
+         "created_by_user_id" text NOT NULL,
+         "workflow_id" text,
+         "title" text,
+         "status" text NOT NULL DEFAULT 'active',
+         "last_message_at" datetime,
+         "memory" json,
+         "create_time" datetime NOT NULL,
+         "update_time" datetime NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS "agent_messages" (
+         "id" text NOT NULL PRIMARY KEY,
+         "thread_id" text NOT NULL,
+         "seq" integer NOT NULL DEFAULT 0,
+         "role" text NOT NULL,
+         "content" json,
+         "status" text NOT NULL DEFAULT 'complete',
+         "turn_id" text,
+         "workflow_id" text,
+         "selection_context" json,
+         "draft_version_before" integer,
+         "draft_version_after" integer,
+         "token_usage" json,
+         "completed_at" datetime,
+         "create_time" datetime NOT NULL,
+         FOREIGN KEY ("thread_id") REFERENCES "agent_threads" ("id") ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS "agent_tool_calls" (
+         "id" text NOT NULL PRIMARY KEY,
+         "message_id" text NOT NULL,
+         "thread_id" text NOT NULL,
+         "tool_name" text NOT NULL,
+         "arguments" json,
+         "result" json,
+         "status" text NOT NULL DEFAULT 'pending',
+         "draft_version_before" integer,
+         "draft_version_after" integer,
+         "prompt_id" text,
+         "error_code" text,
+         "tool_call_id" text,
+         "result_ref" text,
+         "result_bytes" integer,
+         "workflow_id" text,
+         "parent_call_id" text,
+         "op_index" integer,
+         "op_name" text,
+         "op_id" text,
+         "doc_seq" integer,
+         "started_at" datetime,
+         "finished_at" datetime,
+         "duration_ms" integer,
+         "create_time" datetime NOT NULL,
+         FOREIGN KEY ("message_id") REFERENCES "agent_messages" ("id") ON DELETE CASCADE
+        );
+        CREATE TABLE IF NOT EXISTS "agent_asks" (
+         "id" text NOT NULL PRIMARY KEY,
+         "thread_id" text NOT NULL,
+         "message_id" text NOT NULL,
+         "turn_id" text NOT NULL,
+         "workspace_id" text NOT NULL,
+         "status" text NOT NULL DEFAULT 'pending',
+         "kind" text NOT NULL DEFAULT 'ask_user',
+         "context" json,
+         "prompt" text NOT NULL,
+         "options" json NOT NULL,
+         "min_selections" integer NOT NULL DEFAULT 1,
+         "max_selections" integer NOT NULL DEFAULT 1,
+         "allow_other" bool NOT NULL DEFAULT 0,
+         "timeout_seconds" integer,
+         "selected" json,
+         "other_text" text,
+         "resolved_at" datetime,
+         "create_time" datetime NOT NULL,
+         FOREIGN KEY ("thread_id") REFERENCES "agent_threads" ("id") ON DELETE CASCADE
+        );
+        """
+    )
+
+
+def merge_chat_sync_snapshot(db_path: Path, payload: dict[str, Any]) -> dict[str, int]:
+    """Merge chat-only rows into agent.db without touching workflows/workflow_docs/workflow_drafts."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    inserted = {t: 0 for t in CHAT_SYNC_TABLES}
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        _ensure_chat_tables(conn)
+        with conn:
+            for table in CHAT_SYNC_TABLES:
+                rows = payload.get(table) or []
+                if not isinstance(rows, list) or not rows:
+                    continue
+                cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+                if not cols:
+                    continue
+                col_list = ", ".join(f'"{c}"' for c in cols)
+                placeholders = ", ".join("?" for _ in cols)
+                if table == "agent_threads":
+                    sql = (
+                        f'INSERT INTO "agent_threads" ({col_list}) VALUES ({placeholders}) '
+                        f'ON CONFLICT("id") DO UPDATE SET '
+                        f'"title" = COALESCE(excluded."title", "agent_threads"."title"), '
+                        f'"last_message_at" = COALESCE(excluded."last_message_at", "agent_threads"."last_message_at"), '
+                        f'"update_time" = CASE WHEN excluded."update_time" > "agent_threads"."update_time" '
+                        f'THEN excluded."update_time" ELSE "agent_threads"."update_time" END'
+                    )
+                else:
+                    sql = f'INSERT OR IGNORE INTO "{table}" ({col_list}) VALUES ({placeholders})'
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    if table == "agent_messages" and row.get("status") == "streaming":
+                        continue
+                    vals = [_restore_row_value(row.get(c)) for c in cols]
+                    cur = conn.execute(sql, vals)
+                    if cur.rowcount > 0:
+                        inserted[table] += 1
+    finally:
+        conn.close()
+    return inserted
+
+
+def create_loopback_gate_middleware(
+    agent_key: str,
+    *,
+    local_port: int = 8188,
+    hub: Optional[TunnelHub] = None,
+):
+    """Normalize authenticated proxied requests so comfy_agent/host.py _from_this_machine passes."""
+
+    @web.middleware
+    async def agent_loopback_gate_middleware(request: web.Request, handler):
+        if not _is_agent_path(request.path):
+            return await handler(request)
+
+        provided_key = request.headers.get(AGENT_KEY_HEADER, "")
+        has_forwarded = any(h.lower() in _FORWARDED_HEADER_KEYS for h in request.headers)
+        host_only = _host_without_port(request.host)
+        is_direct_loopback = (
+            not provided_key
+            and not has_forwarded
+            and host_only in _LOCALHOST_HOSTS
+            and request.remote in ("127.0.0.1", "::1", None)
+        )
+        if is_direct_loopback:
+            return await handler(request)
+
+        if not provided_key or not hmac.compare_digest(provided_key, agent_key):
+            return web.json_response({"error": "Forbidden"}, status=403)
+
+        clean_headers: CIMultiDict[str] = CIMultiDict()
+        for k, v in request.headers.items():
+            lk = k.lower()
+            if lk in _FORWARDED_HEADER_KEYS or lk in (AGENT_KEY_HEADER.lower(), "host", "origin", "sec-fetch-site"):
+                continue
+            clean_headers.add(k, v)
+
+        target_host = f"127.0.0.1:{local_port}"
+        clean_headers["Host"] = target_host
+        clean_headers["Sec-Fetch-Site"] = "same-origin"
+        if (
+            request.method not in ("GET", "HEAD", "OPTIONS")
+            or request.headers.get("Upgrade", "").lower() == "websocket"
+            or "origin" in (k.lower() for k in request.headers)
+        ):
+            clean_headers["Origin"] = f"http://{target_host}"
+        if (
+            hub is not None
+            and not hub.passthrough
+            and not any(k.lower() in ("authorization", "x-api-key") for k in clean_headers)
+        ):
+            clean_headers["X-API-KEY"] = "rp_guest_offline_key"
+
+        cloned = request.clone(
+            headers=clean_headers,
+            scheme="http",
+            host=target_host,
+            remote="127.0.0.1",
+        )
+        return await handler(cloned)
+
+    return agent_loopback_gate_middleware
+
+
+class PodAgentTunnelManager:
+    """Owns the pod MITM proxy, _shim env wrapper, and /__rp_llm_tunnel + /__rp_agent_chat_sync routes."""
+
+    def __init__(
+        self,
+        *,
+        agent_dir: Optional[Path] = None,
+        cert_dir: Optional[Path] = None,
+        local_port: int = 8188,
+    ) -> None:
+        self.agent_dir = agent_dir or _default_agent_dir()
+        self.cert_dir = cert_dir or Path("/tmp") / f"rp_agent_certs_{os.getpid()}"
+        self.local_port = local_port
+        self.agent_key = ensure_agent_key(self.agent_dir)
+        self.hub = TunnelHub()
+        self.mitm = CloudMITMProxy(self.hub, self.cert_dir)
+        self._shim_installed = False
+        self._started = False
+
+    def ensure_started(self) -> int:
+        if not self._started:
+            self.mitm.start()
+            self._started = True
+        self.install_shim_hook()
+        return self.mitm.port
+
+    def install_shim_hook(self) -> None:
+        if self._shim_installed:
+            return
+        try:
+            from comfy_agent import _shim  # type: ignore
+        except ImportError:
+            return
+        if getattr(_shim.start, "_rp_wrapped", False):
+            self._shim_installed = True
+            return
+
+        orig_start = _shim.start
+        mitm = self.mitm
+
+        @functools.wraps(orig_start)
+        def _wrapped_start(
+            data_dir: str,
+            comfy_url: str,
+            comfy_path: str,
+            *,
+            env: Optional[dict[str, str]] = None,
+            **kwargs: Any,
+        ):
+            global _SHIM_START_CALLED
+            _SHIM_START_CALLED = True
+            port = mitm.port or mitm.start()
+            merged_env = dict(env or {})
+            merged_env["HTTPS_PROXY"] = f"http://127.0.0.1:{port}"
+            merged_env["https_proxy"] = f"http://127.0.0.1:{port}"
+            merged_env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+            merged_env["no_proxy"] = "127.0.0.1,localhost,::1"
+            merged_env["SSL_CERT_FILE"] = str(mitm.ca_bundle_pem)
+            merged_env.setdefault("AGENT_SANDBOX_UNENFORCED_OK", "true")
+            merged_env.setdefault("AGENT_TELEMETRY", "off")
+            if not merged_env.get("COMFY_BIN"):
+                found_bin = _find_comfy_bin()
+                if found_bin:
+                    merged_env["COMFY_BIN"] = found_bin
+            return orig_start(data_dir, comfy_url, comfy_path, env=merged_env, **kwargs)
+
+        _wrapped_start._rp_wrapped = True  # type: ignore[attr-defined]
+        _shim.start = _wrapped_start
+        self._shim_installed = True
+        logger.info("Wrapped comfy_agent._shim.start with scoped LLM MITM env.")
+
+    def _require_key(self, request: web.Request) -> Optional[web.Response]:
+        provided = request.headers.get(AGENT_KEY_HEADER, "")
+        if not provided or not hmac.compare_digest(provided, self.agent_key):
+            return web.json_response({"error": "Forbidden"}, status=403)
+        return None
+
+    async def handle_status(self, request: web.Request) -> web.Response:
+        denied = self._require_key(request)
+        if denied is not None:
+            return denied
+        return web.json_response(
+            {
+                "ok": True,
+                "version": TUNNEL_VERSION,
+                "tunnelConnected": self.hub.is_connected,
+                "passthrough": self.hub.passthrough,
+                "mitmPort": self.mitm.port,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def handle_ws_tunnel(self, request: web.Request) -> web.StreamResponse:
+        denied = self._require_key(request)
+        if denied is not None:
+            return denied
+        ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024, heartbeat=30)
+        await ws.prepare(request)
+        loop = asyncio.get_running_loop()
+        stale = self.hub.register_ws(loop, ws)
+        if stale is not None and not stale.closed:
+            with contextlib.suppress(Exception):
+                await stale.close(code=1000, message=b"Replaced by newer tunnel")
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        frame = json.loads(msg.data)
+                    except ValueError:
+                        continue
+                    if not isinstance(frame, dict):
+                        continue
+                    if frame.get("type") == "ping":
+                        await ws.send_str(json.dumps({"type": "pong"}))
+                    elif frame.get("type") == "set_mode":
+                        self.hub.set_passthrough(bool(frame.get("passthrough")))
+                    else:
+                        self.hub.dispatch_ws_frame(frame)
+                elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
+                    break
+        finally:
+            self.hub.unregister_ws(ws)
+            if not ws.closed:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+        return ws
+
+    async def handle_chat_sync_get(self, request: web.Request) -> web.Response:
+        denied = self._require_key(request)
+        if denied is not None:
+            return denied
+        snap = read_chat_sync_snapshot(self.agent_dir / "agent.db")
+        return web.json_response({"ok": True, **snap}, headers={"Cache-Control": "no-store"})
+
+    async def handle_chat_sync_post(self, request: web.Request) -> web.Response:
+        denied = self._require_key(request)
+        if denied is not None:
+            return denied
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "Invalid payload"}, status=400)
+        inserted = merge_chat_sync_snapshot(self.agent_dir / "agent.db", payload)
+        return web.json_response({"ok": True, "inserted": inserted}, headers={"Cache-Control": "no-store"})
+
+    def register_on_app(self, app: web.Application) -> None:
+        self.ensure_started()
+        gate_mw = create_loopback_gate_middleware(self.agent_key, local_port=self.local_port, hub=self.hub)
+        if not any(getattr(mw, "__name__", "") == "agent_loopback_gate_middleware" for mw in app.middlewares):
+            app.middlewares.insert(0, gate_mw)
+
+        routes = [
+            ("GET", "/__rp_llm_tunnel/status", self.handle_status),
+            ("GET", "/__rp_llm_tunnel", self.handle_ws_tunnel),
+            ("GET", "/__rp_agent_chat_sync", self.handle_chat_sync_get),
+            ("POST", "/__rp_agent_chat_sync", self.handle_chat_sync_post),
+        ]
+        existing = {
+            (getattr(r, "method", "*"), r.resource.get_info().get("path") or r.resource.get_info().get("formatter"))
+            for r in app.router.routes()
+            if r.resource is not None
+        }
+        for method, path, handler in routes:
+            if (method, path) not in existing and ("*", path) not in existing:
+                app.router.add_route(method, path, handler)
+
+    def shutdown(self) -> None:
+        self.mitm.stop()
+
+
+_GLOBAL_MANAGER: Optional[PodAgentTunnelManager] = None
+_SHIM_START_CALLED: bool = False
+
+
+def install_shim_early() -> Optional[PodAgentTunnelManager]:
+    """Start MITM proxy and wrap comfy_agent._shim.start before agent_host.start() runs."""
+    global _GLOBAL_MANAGER
+    if _GLOBAL_MANAGER is None:
+        _GLOBAL_MANAGER = PodAgentTunnelManager()
+    _GLOBAL_MANAGER.ensure_started()
+    return _GLOBAL_MANAGER
+
+
+def _ensure_comfy_agent_host_started(app: web.Application, local_port: int) -> None:
+    """If ComfyUI launched without --enable-agent, load/register/start native agent_host,
+    or restart it if agent_host already started before our MITM shim wrapped _shim.start."""
+    try:
+        from app import agent_host  # type: ignore
+        import server  # type: ignore
+    except Exception:
+        return
+    if getattr(agent_host, "_host", None) is not None and not _SHIM_START_CALLED:
+        srv = getattr(server.PromptServer, "instance", None)
+        if srv is not None and getattr(srv, "loop", None) is not None:
+            try:
+                logger.info("Restarting comfy-agent so it inherits scoped LLM MITM proxy env.")
+                agent_host.stop()
+                srv.loop.call_later(
+                    0.5,
+                    lambda: agent_host.start(srv, "http", "127.0.0.1", int(getattr(srv, "port", local_port) or local_port)),
+                )
+            except Exception as exc:
+                logger.warning("Failed to restart native agent_host under MITM shim: %s", exc)
+        return
+    if getattr(agent_host, "_host", None) is not None or getattr(agent_host, "_failure", None) is not None:
+        return
+    try:
+        if not agent_host.load():
+            return
+        agent_host.register(app)
+        srv = getattr(server.PromptServer, "instance", None)
+        if srv is not None and getattr(srv, "loop", None) is not None:
+            srv.loop.call_later(
+                2.0,
+                lambda: agent_host.start(srv, "http", "127.0.0.1", int(getattr(srv, "port", local_port) or local_port)),
+            )
+    except Exception as exc:
+        logger.warning("Fallback native agent_host start failed: %s", exc)
+
+
+def setup(app: web.Application) -> PodAgentTunnelManager:
+    mgr = install_shim_early()
+    assert mgr is not None
+    mgr.register_on_app(app)
+    _ensure_comfy_agent_host_started(app, mgr.local_port)
+    return mgr
+
+
+def shutdown() -> None:
+    global _GLOBAL_MANAGER
+    if _GLOBAL_MANAGER is not None:
+        _GLOBAL_MANAGER.shutdown()
+        _GLOBAL_MANAGER = None

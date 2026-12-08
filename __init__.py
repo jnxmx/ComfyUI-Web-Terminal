@@ -7,7 +7,14 @@ NODE_DISPLAY_NAME_MAPPINGS = {}
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS", "WEB_DIRECTORY"]
 
 try:
+    from . import pod_agent_tunnel
+    pod_agent_tunnel.install_shim_early()
+except Exception as exc:
+    print(f"[ComfyUI-Web-Terminal] Early pod_agent_tunnel hook skipped: {exc}")
+
+try:
     from . import terminal_server
+    from . import pod_provisioner
     import server
 
     _registered = False
@@ -25,6 +32,10 @@ try:
             if app is None:
                 return False
             terminal_server.setup(app)
+            try:
+                pod_provisioner.setup(app)
+            except Exception as err:
+                print(f"[ComfyUI-Web-Terminal] pod_provisioner setup failed: {err}")
             _registered = True
             print("[ComfyUI-Web-Terminal] Interactive PTY terminal routes registered (/ws/terminal, /terminal).")
             return True
