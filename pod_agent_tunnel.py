@@ -24,8 +24,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from aiohttp import WSMsgType, web
-from multidict import CIMultiDict
+from aiohttp import WSMsgType, streams as aiohttp_streams, web
+from multidict import CIMultiDict, CIMultiDictProxy
 
 logger = logging.getLogger("ComfyUI-Web-Terminal.pod_agent_tunnel")
 
@@ -960,16 +960,65 @@ def _restore_rescued_chat_if_ready(agent_dir: Path) -> None:
     """Re-merge rescued chat rows once comfy-agent has initialized agent.db."""
     rescued_path = agent_dir / ".rp_rescued_chat.json"
     db_path = agent_dir / "agent.db"
-    if not rescued_path.is_file() or not _is_agent_db_initialized(db_path):
+    if not _is_agent_db_initialized(db_path):
         return
+    if rescued_path.is_file():
+        try:
+            snap = json.loads(rescued_path.read_text(encoding="utf-8"))
+            if isinstance(snap, dict):
+                merge_chat_sync_snapshot(db_path, snap)
+            with contextlib.suppress(OSError):
+                rescued_path.unlink()
+        except Exception as exc:
+            logger.warning("Failed to restore rescued chat rows into %s: %s", db_path, exc)
+    _clear_dangling_thread_workflow_ids(db_path)
+
+
+def _workflow_exists(db_path: Path, workflow_id: str) -> bool:
+    """Return True if workflow_id exists in workflows table (or fail open if DB isn't initialized)."""
+    if not workflow_id or not _is_agent_db_initialized(db_path):
+        return True
+    conn: Optional[sqlite3.Connection] = None
     try:
-        snap = json.loads(rescued_path.read_text(encoding="utf-8"))
-        if isinstance(snap, dict):
-            merge_chat_sync_snapshot(db_path, snap)
-        with contextlib.suppress(OSError):
-            rescued_path.unlink()
-    except Exception as exc:
-        logger.warning("Failed to restore rescued chat rows into %s: %s", db_path, exc)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        has_wf = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflows'"
+        ).fetchone()
+        if not has_wf:
+            return True
+        row = conn.execute('SELECT 1 FROM "workflows" WHERE id = ? LIMIT 1', (workflow_id,)).fetchone()
+        return row is not None
+    except Exception:
+        return True
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def _clear_dangling_thread_workflow_ids(db_path: Path) -> None:
+    """Null out agent_threads.workflow_id when it points to a workflow absent from this pod's DB."""
+    if not _is_agent_db_initialized(db_path):
+        return
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        existing = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        if "agent_threads" in existing and "workflows" in existing:
+            with conn:
+                conn.execute(
+                    'UPDATE "agent_threads" SET "workflow_id" = NULL '
+                    'WHERE "workflow_id" IS NOT NULL AND "workflow_id" != \'\' '
+                    'AND "workflow_id" NOT IN (SELECT "id" FROM "workflows")'
+                )
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
 
 
 def _clear_non_anthropic_model_prefs(db_path: Path, thread_id: Optional[str] = None) -> None:
@@ -1144,6 +1193,14 @@ def merge_chat_sync_snapshot(db_path: Path, payload: dict[str, Any]) -> dict[str
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         _ensure_chat_tables(conn)
+        existing_tables = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        existing_workflows: Optional[set[str]] = None
+        if "workflows" in existing_tables:
+            existing_workflows = {
+                str(r[0]) for r in conn.execute('SELECT "id" FROM "workflows"').fetchall() if r[0]
+            }
         with conn:
             for table in CHAT_SYNC_TABLES:
                 rows = payload.get(table) or []
@@ -1170,6 +1227,11 @@ def merge_chat_sync_snapshot(db_path: Path, payload: dict[str, Any]) -> dict[str
                         continue
                     if table == "agent_messages" and row.get("status") == "streaming":
                         continue
+                    if table == "agent_threads" and existing_workflows is not None:
+                        wf_val = row.get("workflow_id")
+                        if wf_val and str(wf_val) not in existing_workflows:
+                            row = dict(row)
+                            row["workflow_id"] = None
                     vals = [_restore_row_value(row.get(c)) for c in cols]
                     cur = conn.execute(sql, vals)
                     if cur.rowcount > 0:
@@ -1230,14 +1292,13 @@ def create_loopback_gate_middleware(
             and not any(k.lower() in ("authorization", "x-api-key") for k in clean_headers)
         ):
             clean_headers["X-API-KEY"] = "rp_guest_offline_key"
-        if (
-            hub is not None
-            and not hub.passthrough
-            and agent_dir is not None
+        should_inspect_msg = (
+            agent_dir is not None
             and request.method == "POST"
             and request.path.startswith("/api/agent/threads/")
             and request.path.endswith("/messages")
-        ):
+        )
+        if should_inspect_msg and hub is not None and not hub.passthrough:
             parts = request.path.split("/")
             tid = parts[4] if len(parts) >= 6 else ""
             _clear_non_anthropic_model_prefs(
@@ -1251,6 +1312,37 @@ def create_loopback_gate_middleware(
             host=target_host,
             remote="127.0.0.1",
         )
+        if should_inspect_msg and request.content_type == "application/json":
+            raw_body = await request.read()
+            try:
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                wf_id = str(payload.get("workflow_id") or "").strip()
+                if wf_id and not _workflow_exists(agent_dir / "agent.db", wf_id):
+                    payload.pop("workflow_id", None)
+                    raw_body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    clean_headers["Content-Length"] = str(len(raw_body))
+                    clean_headers.popall("Transfer-Encoding", None)
+                    cloned._headers = CIMultiDictProxy(clean_headers)
+                    cloned._raw_headers = tuple(
+                        (k.encode("latin-1"), v.encode("latin-1")) for k, v in clean_headers.items()
+                    )
+                    logger.info(
+                        "Stripped unknown workflow_id %s from %s so comfy-agent mints a fresh draft.",
+                        wf_id,
+                        request.path,
+                    )
+            new_reader = aiohttp_streams.StreamReader(
+                cloned._protocol,
+                2**16,
+                loop=asyncio.get_running_loop(),
+            )
+            new_reader.feed_data(raw_body)
+            new_reader.feed_eof()
+            cloned._payload = new_reader
+            cloned._read_bytes = raw_body
         return await handler(cloned)
 
     return agent_loopback_gate_middleware
@@ -1281,6 +1373,7 @@ class PodAgentTunnelManager:
             if found_bin:
                 os.environ["COMFY_BIN"] = found_bin
         _rescue_uninitialized_agent_db(self.agent_dir)
+        _clear_dangling_thread_workflow_ids(self.agent_dir / "agent.db")
         if not self._started:
             self.mitm.start()
             self._started = True
