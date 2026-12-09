@@ -708,6 +708,22 @@ class CloudMITMProxy:
         if method == "POST" and (path == "/api/agent/llm/v1/messages" or path.endswith("/v1/messages")):
             return await self._handle_llm_messages(writer, body, keep_alive)
 
+        if method == "POST" and path.endswith(("/v1/responses", "/v1/chat/completions")):
+            logger.warning("Rejected non-Anthropic LLM request (%s) while local backend MITM is active.", path)
+            return await self._write_json(
+                writer,
+                400,
+                "Bad Request",
+                {
+                    "type": "error",
+                    "error": {
+                        "type": "invalid_request_error",
+                        "message": "OpenAI-wire models require switching backend to Comfy Cloud (Native).",
+                    },
+                },
+                keep_alive,
+            )
+
         # Telemetry / OTLP / other non-critical cloud endpoints
         return await self._write_json(writer, 200, "OK", {}, keep_alive)
 
@@ -956,6 +972,42 @@ def _restore_rescued_chat_if_ready(agent_dir: Path) -> None:
         logger.warning("Failed to restore rescued chat rows into %s: %s", db_path, exc)
 
 
+def _clear_non_anthropic_model_prefs(db_path: Path, thread_id: Optional[str] = None) -> None:
+    """Clear global OpenAI-wire model preferences and reset non-Anthropic thread pins when using local backends."""
+    if not _is_agent_db_initialized(db_path):
+        return
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        existing = {
+            r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        with conn:
+            if "agent_model_preferences" in existing:
+                conn.execute("DELETE FROM agent_model_preferences")
+            if "agent_threads" in existing:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(agent_threads)").fetchall()}
+                set_cols = [
+                    c for c in ("model_selection_id", "model_name", "model_wire", "model_strategy") if c in cols
+                ]
+                if "model_wire" in cols and set_cols:
+                    set_sql = ", ".join(f'"{c}" = NULL' for c in set_cols)
+                    where_wire = "model_wire IS NOT NULL AND model_wire != '' AND LOWER(model_wire) != 'anthropic'"
+                    if thread_id:
+                        conn.execute(
+                            f'UPDATE "agent_threads" SET {set_sql} WHERE id = ? AND {where_wire}',
+                            (thread_id,),
+                        )
+                    else:
+                        conn.execute(f'UPDATE "agent_threads" SET {set_sql} WHERE {where_wire}')
+    except Exception:
+        pass
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
 def read_chat_sync_snapshot(db_path: Path) -> dict[str, Any]:
     """Read only finalized chat-history rows from agent.db (never CRDT workflow tables)."""
     result: dict[str, Any] = {t: [] for t in CHAT_SYNC_TABLES}
@@ -1132,6 +1184,7 @@ def create_loopback_gate_middleware(
     *,
     local_port: int = 8188,
     hub: Optional[TunnelHub] = None,
+    agent_dir: Optional[Path] = None,
 ):
     """Normalize authenticated proxied requests so comfy_agent/host.py _from_this_machine passes."""
 
@@ -1177,6 +1230,20 @@ def create_loopback_gate_middleware(
             and not any(k.lower() in ("authorization", "x-api-key") for k in clean_headers)
         ):
             clean_headers["X-API-KEY"] = "rp_guest_offline_key"
+        if (
+            hub is not None
+            and not hub.passthrough
+            and agent_dir is not None
+            and request.method == "POST"
+            and request.path.startswith("/api/agent/threads/")
+            and request.path.endswith("/messages")
+        ):
+            parts = request.path.split("/")
+            tid = parts[4] if len(parts) >= 6 else ""
+            _clear_non_anthropic_model_prefs(
+                agent_dir / "agent.db",
+                thread_id=(tid if tid and tid != "new" else None),
+            )
 
         cloned = request.clone(
             headers=clean_headers,
@@ -1310,7 +1377,10 @@ class PodAgentTunnelManager:
                     if frame.get("type") == "ping":
                         await ws.send_str(json.dumps({"type": "pong"}))
                     elif frame.get("type") == "set_mode":
-                        self.hub.set_passthrough(bool(frame.get("passthrough")))
+                        pt = bool(frame.get("passthrough"))
+                        self.hub.set_passthrough(pt)
+                        if not pt:
+                            _clear_non_anthropic_model_prefs(self.agent_dir / "agent.db")
                     else:
                         self.hub.dispatch_ws_frame(frame)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
@@ -1352,7 +1422,12 @@ class PodAgentTunnelManager:
 
     def register_on_app(self, app: web.Application) -> None:
         self.ensure_started()
-        gate_mw = create_loopback_gate_middleware(self.agent_key, local_port=self.local_port, hub=self.hub)
+        gate_mw = create_loopback_gate_middleware(
+            self.agent_key,
+            local_port=self.local_port,
+            hub=self.hub,
+            agent_dir=self.agent_dir,
+        )
         if not any(getattr(mw, "__name__", "") == "agent_loopback_gate_middleware" for mw in app.middlewares):
             app.middlewares.insert(0, gate_mw)
 
