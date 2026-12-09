@@ -6,6 +6,7 @@ import asyncio
 import base64
 import contextlib
 import functools
+import hashlib
 import hmac
 import json
 import logging
@@ -20,6 +21,8 @@ import sysconfig
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -33,6 +36,8 @@ TUNNEL_VERSION = "1"
 AGENT_KEY_HEADER = "X-RP-Agent-Key"
 DEFAULT_AGENT_DIR = Path("/workspace/ComfyUI/user/__agent")
 KEY_FILENAME = ".rp_agent_key"
+MODE_FILENAME = ".rp_agent_mode.json"
+GUEST_OFFLINE_API_KEY = "rp_guest_offline_key"
 
 AGENT_ROUTE_PREFIXES = ("/api/agent", "/api/workflows")
 _FORWARDED_HEADER_KEYS = frozenset(
@@ -97,6 +102,39 @@ def ensure_agent_key(agent_dir: Optional[Path] = None) -> str:
             os.unlink(tmp_name)
         raise
     return key
+
+
+def _load_passthrough_mode(agent_dir: Optional[Path] = None) -> bool:
+    """Restore persisted passthrough mode from disk (defaults to False on first boot)."""
+    base = agent_dir or _default_agent_dir()
+    mode_path = base / MODE_FILENAME
+    try:
+        raw = mode_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return bool(data.get("passthrough", False))
+    except (OSError, ValueError, TypeError):
+        pass
+    return False
+
+
+def _save_passthrough_mode(agent_dir: Optional[Path], passthrough: bool) -> None:
+    """Persist passthrough mode atomically so pod restarts preserve Comfy Cloud selection."""
+    base = agent_dir or _default_agent_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    mode_path = base / MODE_FILENAME
+    fd, tmp_name = tempfile.mkstemp(prefix=".rp_mode.", dir=str(base))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"passthrough": bool(passthrough)}, fh)
+            fh.write("\n")
+        if os.name == "posix":
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, mode_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        logger.debug("Failed to persist passthrough mode to %s", mode_path, exc_info=True)
 
 
 def _find_comfy_bin() -> Optional[str]:
@@ -261,11 +299,11 @@ def _build_ca_bundle(ca_pem: Path, cert_dir: Path) -> Path:
 class TunnelHub:
     """Bridges incoming /v1/messages calls on the MITM proxy with the Desktop WS tunnel."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, passthrough: bool = False) -> None:
         self._lock = threading.Lock()
         self._main_loop: Optional[asyncio.AbstractEventLoop] = None
         self._ws: Optional[web.WebSocketResponse] = None
-        self._passthrough: bool = False
+        self._passthrough: bool = bool(passthrough)
         self._pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = {}
 
     @property
@@ -358,8 +396,31 @@ class TunnelHub:
             p_loop.call_soon_threadsafe(queue.put_nowait, frame)
 
 
+def _fetch_upstream_user_profile(
+    target_host: str,
+    fwd_headers: dict[str, str],
+) -> Optional[dict[str, Any]]:
+    """Query real upstream /api/user bypassing local HTTP(S)_PROXY."""
+    url = f"https://{target_host}/api/user"
+    req = urllib.request.Request(url, headers=fwd_headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=5.0) as resp:
+            if int(getattr(resp, "status", 200)) != 200:
+                return None
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw)
+        if isinstance(data, dict) and any(data.get(k) for k in ("id", "user_id", "uid")):
+            return data
+    except Exception:
+        logger.debug("Upstream /api/user fetch failed for %s", target_host, exc_info=True)
+    return None
+
+
 class CloudMITMProxy:
     """Loopback HTTP CONNECT proxy intercepting only cloud.comfy.org / api.comfy.org."""
+
+    _USER_PROFILE_TTL_S = 300.0
 
     def __init__(
         self,
@@ -367,6 +428,7 @@ class CloudMITMProxy:
         cert_dir: Path,
         *,
         user_profile: Optional[dict[str, Any]] = None,
+        upstream_user_fetcher: Optional[Callable[[str, dict[str, str]], Optional[dict[str, Any]]]] = None,
     ) -> None:
         self.hub = hub
         self.cert_dir = cert_dir
@@ -378,6 +440,7 @@ class CloudMITMProxy:
             "name": "Cloud Agent",
             "workspace_id": "w-cloud-agent",
         }
+        self._upstream_user_fetcher = upstream_user_fetcher
         self.ca_pem, self.leaf_pem, self.leaf_key = generate_ephemeral_certs(cert_dir)
         self.ca_bundle_pem = _build_ca_bundle(self.ca_pem, cert_dir)
         self.port: int = 0
@@ -385,6 +448,11 @@ class CloudMITMProxy:
         self._thread: Optional[threading.Thread] = None
         self._server: Optional[asyncio.AbstractServer] = None
         self._client_tasks: set[asyncio.Task[Any]] = set()
+        self._cloud_tasks: set[asyncio.Task[Any]] = set()
+        self._cloud_writers: set[asyncio.StreamWriter] = set()
+        self._user_profile_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._last_real_user_profile: Optional[dict[str, Any]] = None
+        self._user_profile_lock = threading.Lock()
         self._ready = threading.Event()
         self._start_error: Optional[BaseException] = None
 
@@ -420,6 +488,39 @@ class CloudMITMProxy:
         self._thread = None
         self._server = None
         self._loop = None
+
+    def drop_cloud_connections(self) -> int:
+        """Close active keep-alive / tunnel connections to intercepted cloud hosts.
+
+        Called when passthrough mode changes so HTTP clients (e.g. Go's http.Transport)
+        cannot reuse stale MITM sockets after switching to Comfy Cloud (or vice versa).
+        """
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return 0
+        done = threading.Event()
+        dropped = [0]
+
+        def _drop() -> None:
+            try:
+                tasks = list(self._cloud_tasks)
+                writers = list(self._cloud_writers)
+                dropped[0] = len(tasks)
+                for wr in writers:
+                    with contextlib.suppress(Exception):
+                        wr.close()
+                for task in tasks:
+                    task.cancel()
+            finally:
+                done.set()
+
+        try:
+            loop.call_soon_threadsafe(_drop)
+        except Exception:
+            return 0
+        if threading.current_thread() is not self._thread:
+            done.wait(timeout=1.0)
+        return dropped[0]
 
     def _run_loop(self) -> None:
         loop = asyncio.new_event_loop()
@@ -471,6 +572,7 @@ class CloudMITMProxy:
         cur_task = asyncio.current_task()
         if cur_task is not None:
             self._client_tasks.add(cur_task)
+        up_writer: Optional[asyncio.StreamWriter] = None
         try:
             raw_line = await asyncio.wait_for(reader.readline(), timeout=15.0)
             if not raw_line:
@@ -501,7 +603,12 @@ class CloudMITMProxy:
                 host, port = target, 443
 
             host_lower = host.strip().lower()
-            if host_lower in _INTERCEPTED_CLOUD_HOSTS and not self.hub.passthrough:
+            is_cloud_host = host_lower in _INTERCEPTED_CLOUD_HOSTS
+            if is_cloud_host:
+                if cur_task is not None:
+                    self._cloud_tasks.add(cur_task)
+                self._cloud_writers.add(writer)
+            if is_cloud_host and not self.hub.passthrough:
                 writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await writer.drain()
                 await self._serve_mitm_tls(reader, writer, ssl_ctx, host_lower)
@@ -515,6 +622,8 @@ class CloudMITMProxy:
                 await writer.drain()
                 writer.close()
                 return
+            if is_cloud_host:
+                self._cloud_writers.add(up_writer)
 
             writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             await writer.drain()
@@ -538,8 +647,12 @@ class CloudMITMProxy:
             with contextlib.suppress(Exception):
                 writer.close()
         finally:
+            self._cloud_writers.discard(writer)
+            if up_writer is not None:
+                self._cloud_writers.discard(up_writer)
             if cur_task is not None:
                 self._client_tasks.discard(cur_task)
+                self._cloud_tasks.discard(cur_task)
 
     async def _serve_mitm_tls(
         self,
@@ -569,9 +682,9 @@ class CloudMITMProxy:
         writer = asyncio.StreamWriter(tls_transport, tls_protocol, reader, loop)
 
         try:
-            while True:
+            while not self.hub.passthrough:
                 req = await self._read_http_request(reader)
-                if req is None:
+                if req is None or self.hub.passthrough:
                     break
                 method, path, headers, body = req
                 keep_alive = headers.get("connection", "").lower() != "close"
@@ -658,6 +771,45 @@ class CloudMITMProxy:
         await writer.drain()
         return not keep_alive
 
+    def _resolve_user_profile(self, target_host: str, headers: dict[str, str]) -> dict[str, Any]:
+        """Resolve signed-in Comfy Cloud user identity when a real credential is present."""
+        auth = headers.get("authorization", "").strip()
+        x_api_key = headers.get("x-api-key", "").strip()
+        cookie = headers.get("cookie", "").strip()
+        is_synthetic_guest = x_api_key == GUEST_OFFLINE_API_KEY and not auth and not cookie
+        if (not auth and not x_api_key and not cookie) or is_synthetic_guest:
+            with self._user_profile_lock:
+                return self._last_real_user_profile or self.user_profile
+
+        digest = hashlib.sha256(
+            f"{target_host}\0{auth}\0{x_api_key}\0{cookie}".encode("utf-8", errors="replace")
+        ).hexdigest()
+        now = time.monotonic()
+        with self._user_profile_lock:
+            cached = self._user_profile_cache.get(digest)
+            if cached is not None and (now - cached[0]) < self._USER_PROFILE_TTL_S:
+                return cached[1]
+
+        fwd_headers: dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": headers.get("user-agent") or "RunPod-Desktop-MITM/1.0",
+        }
+        if auth:
+            fwd_headers["Authorization"] = auth
+        if x_api_key:
+            fwd_headers["X-Api-Key"] = x_api_key
+        if cookie:
+            fwd_headers["Cookie"] = cookie
+
+        fetcher = self._upstream_user_fetcher or _fetch_upstream_user_profile
+        profile = fetcher(target_host, fwd_headers)
+        if isinstance(profile, dict) and any(profile.get(k) for k in ("id", "user_id", "uid")):
+            with self._user_profile_lock:
+                self._user_profile_cache[digest] = (now, profile)
+                self._last_real_user_profile = profile
+            return profile
+        return self.user_profile
+
     async def _dispatch_cloud_http(
         self,
         writer: asyncio.StreamWriter,
@@ -671,7 +823,9 @@ class CloudMITMProxy:
         path = path_qs.split("?", 1)[0]
 
         if method == "GET" and path == "/api/user":
-            return await self._write_json(writer, 200, "OK", self.user_profile, keep_alive)
+            loop = asyncio.get_running_loop()
+            profile = await loop.run_in_executor(None, self._resolve_user_profile, target_host, headers)
+            return await self._write_json(writer, 200, "OK", profile, False)
 
         if method == "GET" and path == "/api/billing/balance":
             return await self._write_json(
@@ -686,7 +840,7 @@ class CloudMITMProxy:
                     "effective_balance_authoritative": True,
                     "currency": "usd",
                 },
-                keep_alive,
+                False,
             )
 
         if method == "GET" and path == "/api/billing/status":
@@ -699,11 +853,11 @@ class CloudMITMProxy:
                     "subscription_tier": "PRO",
                     "is_active": True,
                 },
-                keep_alive,
+                False,
             )
 
         if method == "POST" and path.endswith("/v1/admit"):
-            return await self._write_json(writer, 200, "OK", {}, keep_alive)
+            return await self._write_json(writer, 200, "OK", {}, False)
 
         if method == "POST" and (path == "/api/agent/llm/v1/messages" or path.endswith("/v1/messages")):
             return await self._handle_llm_messages(writer, body, keep_alive)
@@ -721,11 +875,11 @@ class CloudMITMProxy:
                         "message": "OpenAI-wire models require switching backend to Comfy Cloud (Native).",
                     },
                 },
-                keep_alive,
+                False,
             )
 
         # Telemetry / OTLP / other non-critical cloud endpoints
-        return await self._write_json(writer, 200, "OK", {}, keep_alive)
+        return await self._write_json(writer, 200, "OK", {}, False)
 
     async def _handle_llm_messages(
         self,
@@ -1286,12 +1440,13 @@ def create_loopback_gate_middleware(
             or "origin" in (k.lower() for k in request.headers)
         ):
             clean_headers["Origin"] = f"http://{target_host}"
-        if (
-            hub is not None
-            and not hub.passthrough
-            and not any(k.lower() in ("authorization", "x-api-key") for k in clean_headers)
-        ):
-            clean_headers["X-API-KEY"] = "rp_guest_offline_key"
+        has_header_cred = any(k.lower() in ("authorization", "x-api-key") for k in clean_headers)
+        has_query_cred = any(
+            k.lower() in ("token", "x-api-key", "api_key") and str(v or "").strip()
+            for k, v in request.query.items()
+        )
+        if hub is not None and not hub.passthrough and not has_header_cred and not has_query_cred:
+            clean_headers["X-API-KEY"] = GUEST_OFFLINE_API_KEY
         should_inspect_msg = (
             agent_dir is not None
             and request.method == "POST"
@@ -1362,7 +1517,7 @@ class PodAgentTunnelManager:
         self.cert_dir = cert_dir or Path("/tmp") / f"rp_agent_certs_{os.getpid()}"
         self.local_port = local_port
         self.agent_key = ensure_agent_key(self.agent_dir)
-        self.hub = TunnelHub()
+        self.hub = TunnelHub(passthrough=_load_passthrough_mode(self.agent_dir))
         self.mitm = CloudMITMProxy(self.hub, self.cert_dir)
         self._shim_installed = False
         self._started = False
@@ -1471,7 +1626,11 @@ class PodAgentTunnelManager:
                         await ws.send_str(json.dumps({"type": "pong"}))
                     elif frame.get("type") == "set_mode":
                         pt = bool(frame.get("passthrough"))
+                        prev_pt = self.hub.passthrough
                         self.hub.set_passthrough(pt)
+                        _save_passthrough_mode(self.agent_dir, pt)
+                        if pt != prev_pt:
+                            self.mitm.drop_cloud_connections()
                         if not pt:
                             _clear_non_anthropic_model_prefs(self.agent_dir / "agent.db")
                     else:
