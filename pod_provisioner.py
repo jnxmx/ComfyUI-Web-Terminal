@@ -480,23 +480,24 @@ async def api_provision_upload_input(request: web.Request) -> web.Response:
     else:
         file_bytes = await request.read()
 
-    safe_name = os.path.basename(_sanitize_filename(raw_name))
-    if not safe_name or safe_name in (".", ".."):
+    safe_rel = _sanitize_filename(raw_name)
+    if not safe_rel or safe_rel in (".", ".."):
         return web.json_response({"ok": False, "error": "Invalid filename."}, status=400)
     if file_bytes is None:
         return web.json_response({"ok": False, "error": "Missing file payload."}, status=400)
 
     input_dir = Path(_get_input_dir())
     input_dir.mkdir(parents=True, exist_ok=True)
-    target = (input_dir / safe_name).resolve()
+    target = (input_dir / safe_rel).resolve()
     try:
         target.relative_to(input_dir.resolve())
     except ValueError:
         return web.json_response({"ok": False, "error": "Path traversal rejected."}, status=403)
 
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(file_bytes)
     return web.json_response(
-        {"ok": True, "name": safe_name, "bytes": len(file_bytes), "path": str(target)},
+        {"ok": True, "name": safe_rel, "bytes": len(file_bytes), "path": str(target)},
         headers={"Cache-Control": "no-store"},
     )
 

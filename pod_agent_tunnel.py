@@ -103,21 +103,13 @@ def _find_comfy_bin() -> Optional[str]:
     scripts_dir = sysconfig.get_path("scripts") or ""
     exe = ".exe" if os.name == "nt" else ""
     candidates: list[str] = []
-    if scripts_dir:
-        candidates.extend(
-            [
-                os.path.join(scripts_dir, "comfy-cli-slim" + exe),
-                os.path.join(scripts_dir, "comfy" + exe),
-            ]
-        )
-    py_bin = os.path.dirname(sys.executable)
-    if py_bin and py_bin != scripts_dir:
-        candidates.extend(
-            [
-                os.path.join(py_bin, "comfy-cli-slim" + exe),
-                os.path.join(py_bin, "comfy" + exe),
-            ]
-        )
+    for base in (scripts_dir, os.path.dirname(sys.executable), "/usr/local/bin"):
+        if not base:
+            continue
+        for name in ("comfy-cli-slim" + exe, "comfy" + exe):
+            cand = os.path.join(base, name)
+            if cand not in candidates:
+                candidates.append(cand)
     for path in candidates:
         if os.path.isfile(path):
             return path
@@ -897,6 +889,73 @@ def _restore_row_value(val: Any) -> Any:
     return val
 
 
+def _is_agent_db_initialized(db_path: Path) -> bool:
+    """Return True only if agent.db has already been initialized by comfy-agent."""
+    if not db_path.is_file():
+        return False
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        uv_row = conn.execute("PRAGMA user_version").fetchone()
+        user_version = int(uv_row[0]) if uv_row and uv_row[0] is not None else 0
+        if user_version >= 1:
+            return True
+        has_workflows = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflows'"
+        ).fetchone()
+        return has_workflows is not None
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def _rescue_uninitialized_agent_db(agent_dir: Path) -> bool:
+    """Rescue rows from a chat-only user_version=0 agent.db so comfy-agent 0.2.0 can init cleanly."""
+    db_path = agent_dir / "agent.db"
+    if not db_path.is_file() or _is_agent_db_initialized(db_path):
+        return False
+    try:
+        snap = read_chat_sync_snapshot(db_path)
+        if any(snap.get(t) for t in CHAT_SYNC_TABLES):
+            rescued_path = agent_dir / ".rp_rescued_chat.json"
+            fd, tmp_name = tempfile.mkstemp(prefix=".rp_rescued.", dir=str(agent_dir))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(snap, fh, ensure_ascii=False)
+                os.replace(tmp_name, rescued_path)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+        for name in ("agent.db", "agent.db-wal", "agent.db-shm"):
+            p = agent_dir / name
+            if p.exists():
+                os.replace(p, agent_dir / f"{name}.legacy_bak")
+        logger.info("Rescued uninitialized user_version=0 agent.db in %s for comfy-agent init.", agent_dir)
+        return True
+    except Exception as exc:
+        logger.warning("Failed to rescue uninitialized agent.db in %s: %s", agent_dir, exc)
+        return False
+
+
+def _restore_rescued_chat_if_ready(agent_dir: Path) -> None:
+    """Re-merge rescued chat rows once comfy-agent has initialized agent.db."""
+    rescued_path = agent_dir / ".rp_rescued_chat.json"
+    db_path = agent_dir / "agent.db"
+    if not rescued_path.is_file() or not _is_agent_db_initialized(db_path):
+        return
+    try:
+        snap = json.loads(rescued_path.read_text(encoding="utf-8"))
+        if isinstance(snap, dict):
+            merge_chat_sync_snapshot(db_path, snap)
+        with contextlib.suppress(OSError):
+            rescued_path.unlink()
+    except Exception as exc:
+        logger.warning("Failed to restore rescued chat rows into %s: %s", db_path, exc)
+
+
 def read_chat_sync_snapshot(db_path: Path) -> dict[str, Any]:
     """Read only finalized chat-history rows from agent.db (never CRDT workflow tables)."""
     result: dict[str, Any] = {t: [] for t in CHAT_SYNC_TABLES}
@@ -1150,6 +1209,11 @@ class PodAgentTunnelManager:
         self._started = False
 
     def ensure_started(self) -> int:
+        if not os.environ.get("COMFY_BIN"):
+            found_bin = _find_comfy_bin()
+            if found_bin:
+                os.environ["COMFY_BIN"] = found_bin
+        _rescue_uninitialized_agent_db(self.agent_dir)
         if not self._started:
             self.mitm.start()
             self._started = True
@@ -1194,6 +1258,7 @@ class PodAgentTunnelManager:
                 found_bin = _find_comfy_bin()
                 if found_bin:
                     merged_env["COMFY_BIN"] = found_bin
+            _rescue_uninitialized_agent_db(Path(data_dir))
             return orig_start(data_dir, comfy_url, comfy_path, env=merged_env, **kwargs)
 
         _wrapped_start._rp_wrapped = True  # type: ignore[attr-defined]
@@ -1261,6 +1326,7 @@ class PodAgentTunnelManager:
         denied = self._require_key(request)
         if denied is not None:
             return denied
+        _restore_rescued_chat_if_ready(self.agent_dir)
         snap = read_chat_sync_snapshot(self.agent_dir / "agent.db")
         return web.json_response({"ok": True, **snap}, headers={"Cache-Control": "no-store"})
 
@@ -1274,7 +1340,14 @@ class PodAgentTunnelManager:
             return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"ok": False, "error": "Invalid payload"}, status=400)
-        inserted = merge_chat_sync_snapshot(self.agent_dir / "agent.db", payload)
+        db_path = self.agent_dir / "agent.db"
+        if not _is_agent_db_initialized(db_path):
+            return web.json_response(
+                {"ok": True, "deferred": True, "inserted": {t: 0 for t in CHAT_SYNC_TABLES}},
+                headers={"Cache-Control": "no-store"},
+            )
+        _restore_rescued_chat_if_ready(self.agent_dir)
+        inserted = merge_chat_sync_snapshot(db_path, payload)
         return web.json_response({"ok": True, "inserted": inserted}, headers={"Cache-Control": "no-store"})
 
     def register_on_app(self, app: web.Application) -> None:
@@ -1316,27 +1389,42 @@ def install_shim_early() -> Optional[PodAgentTunnelManager]:
 
 
 def _ensure_comfy_agent_host_started(app: web.Application, local_port: int) -> None:
-    """If ComfyUI launched without --enable-agent, load/register/start native agent_host,
-    or restart it if agent_host already started before our MITM shim wrapped _shim.start."""
+    """Ensure native agent_host runs with COMFY_BIN and our MITM shim wrapped."""
+    if not os.environ.get("COMFY_BIN"):
+        found_bin = _find_comfy_bin()
+        if found_bin:
+            os.environ["COMFY_BIN"] = found_bin
     try:
         from app import agent_host  # type: ignore
         import server  # type: ignore
     except Exception:
         return
-    if getattr(agent_host, "_host", None) is not None and not _SHIM_START_CALLED:
-        srv = getattr(server.PromptServer, "instance", None)
-        if srv is not None and getattr(srv, "loop", None) is not None:
-            try:
-                logger.info("Restarting comfy-agent so it inherits scoped LLM MITM proxy env.")
-                agent_host.stop()
-                srv.loop.call_later(
-                    0.5,
-                    lambda: agent_host.start(srv, "http", "127.0.0.1", int(getattr(srv, "port", local_port) or local_port)),
-                )
-            except Exception as exc:
-                logger.warning("Failed to restart native agent_host under MITM shim: %s", exc)
+    host_obj = getattr(agent_host, "_host", None)
+    if host_obj is not None:
+        host_thread = getattr(host_obj, "_thread", None)
+        host_status: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            raw_status = host_obj.status()
+            if isinstance(raw_status, dict):
+                host_status = raw_status
+        needs_restart = (
+            (host_thread is not None and not _SHIM_START_CALLED)
+            or (host_status.get("state") == "failed" and host_status.get("reason") == "not_found")
+        )
+        if needs_restart:
+            srv = getattr(server.PromptServer, "instance", None)
+            if srv is not None and getattr(srv, "loop", None) is not None:
+                try:
+                    logger.info("Restarting comfy-agent so it inherits COMFY_BIN and scoped LLM MITM proxy env.")
+                    agent_host.stop()
+                    srv.loop.call_later(
+                        0.5,
+                        lambda: agent_host.start(srv, "http", "127.0.0.1", int(getattr(srv, "port", local_port) or local_port)),
+                    )
+                except Exception as exc:
+                    logger.warning("Failed to restart native agent_host under MITM shim: %s", exc)
         return
-    if getattr(agent_host, "_host", None) is not None or getattr(agent_host, "_failure", None) is not None:
+    if getattr(agent_host, "_failure", None) is not None:
         return
     try:
         if not agent_host.load():
