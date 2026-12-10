@@ -32,11 +32,12 @@ from multidict import CIMultiDict, CIMultiDictProxy
 
 logger = logging.getLogger("ComfyUI-Web-Terminal.pod_agent_tunnel")
 
-TUNNEL_VERSION = "1"
+TUNNEL_VERSION = "2"
 AGENT_KEY_HEADER = "X-RP-Agent-Key"
 DEFAULT_AGENT_DIR = Path("/workspace/ComfyUI/user/__agent")
 KEY_FILENAME = ".rp_agent_key"
 MODE_FILENAME = ".rp_agent_mode.json"
+USER_PROFILE_FILENAME = ".rp_cloud_user.json"
 GUEST_OFFLINE_API_KEY = "rp_guest_offline_key"
 
 AGENT_ROUTE_PREFIXES = ("/api/agent", "/api/workflows")
@@ -417,6 +418,48 @@ def _fetch_upstream_user_profile(
     return None
 
 
+def _extract_profile_id(profile: Optional[dict[str, Any]]) -> str:
+    if not isinstance(profile, dict):
+        return ""
+    for key in ("id", "user_id", "uid"):
+        val = str(profile.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _load_cached_user_profile(agent_dir: Path) -> Optional[dict[str, Any]]:
+    path = agent_dir / USER_PROFILE_FILENAME
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and _extract_profile_id(data):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_cached_user_profile(agent_dir: Path, profile: dict[str, Any]) -> None:
+    uid = _extract_profile_id(profile)
+    if not uid or uid == "local-user":
+        return
+    sanitized = {
+        "id": str(profile.get("id") or uid),
+        "user_id": str(profile.get("user_id") or uid),
+        "uid": str(profile.get("uid") or uid),
+    }
+    try:
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        path = agent_dir / USER_PROFILE_FILENAME
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sanitized), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
 class CloudMITMProxy:
     """Loopback HTTP CONNECT proxy intercepting only cloud.comfy.org / api.comfy.org."""
 
@@ -429,6 +472,8 @@ class CloudMITMProxy:
         *,
         user_profile: Optional[dict[str, Any]] = None,
         upstream_user_fetcher: Optional[Callable[[str, dict[str, str]], Optional[dict[str, Any]]]] = None,
+        agent_dir: Optional[Path] = None,
+        on_owner_conflict: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.hub = hub
         self.cert_dir = cert_dir
@@ -441,6 +486,8 @@ class CloudMITMProxy:
             "workspace_id": "w-cloud-agent",
         }
         self._upstream_user_fetcher = upstream_user_fetcher
+        self._agent_dir = agent_dir
+        self._on_owner_conflict = on_owner_conflict
         self.ca_pem, self.leaf_pem, self.leaf_key = generate_ephemeral_certs(cert_dir)
         self.ca_bundle_pem = _build_ca_bundle(self.ca_pem, cert_dir)
         self.port: int = 0
@@ -451,10 +498,19 @@ class CloudMITMProxy:
         self._cloud_tasks: set[asyncio.Task[Any]] = set()
         self._cloud_writers: set[asyncio.StreamWriter] = set()
         self._user_profile_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-        self._last_real_user_profile: Optional[dict[str, Any]] = None
+        self._last_real_user_profile: Optional[dict[str, Any]] = (
+            _load_cached_user_profile(agent_dir) if agent_dir is not None else None
+        )
+        self._served_owner_profile: Optional[dict[str, Any]] = None
         self._user_profile_lock = threading.Lock()
         self._ready = threading.Event()
         self._start_error: Optional[BaseException] = None
+
+    def reset_owner_tracking(self) -> None:
+        """Clear in-process served owner tracking after comfy-agent restarts."""
+        with self._user_profile_lock:
+            self._served_owner_profile = None
+            self._user_profile_cache.clear()
 
     def start(self) -> int:
         if self._thread is not None and self._thread.is_alive():
@@ -779,7 +835,10 @@ class CloudMITMProxy:
         is_synthetic_guest = x_api_key == GUEST_OFFLINE_API_KEY and not auth and not cookie
         if (not auth and not x_api_key and not cookie) or is_synthetic_guest:
             with self._user_profile_lock:
-                return self._last_real_user_profile or self.user_profile
+                selected = self._last_real_user_profile or self.user_profile
+                if self._served_owner_profile is None:
+                    self._served_owner_profile = selected
+                return selected
 
         digest = hashlib.sha256(
             f"{target_host}\0{auth}\0{x_api_key}\0{cookie}".encode("utf-8", errors="replace")
@@ -803,12 +862,37 @@ class CloudMITMProxy:
 
         fetcher = self._upstream_user_fetcher or _fetch_upstream_user_profile
         profile = fetcher(target_host, fwd_headers)
-        if isinstance(profile, dict) and any(profile.get(k) for k in ("id", "user_id", "uid")):
+        if not (isinstance(profile, dict) and _extract_profile_id(profile)) and target_host != "cloud.comfy.org":
+            profile = fetcher("cloud.comfy.org", fwd_headers)
+
+        resolved_real = isinstance(profile, dict) and bool(_extract_profile_id(profile))
+        conflict_cb: Optional[Callable[[str], Any]] = None
+        if resolved_real:
+            assert isinstance(profile, dict)
+            if self._agent_dir is not None:
+                _save_cached_user_profile(self._agent_dir, profile)
             with self._user_profile_lock:
                 self._user_profile_cache[digest] = (now, profile)
                 self._last_real_user_profile = profile
-            return profile
-        return self.user_profile
+                prev_id = _extract_profile_id(self._served_owner_profile)
+                new_id = _extract_profile_id(profile)
+                if self._on_owner_conflict is not None and prev_id and new_id and prev_id != new_id:
+                    conflict_cb = self._on_owner_conflict
+                    result = self._served_owner_profile
+                    assert result is not None
+                else:
+                    if self._served_owner_profile is None:
+                        self._served_owner_profile = profile
+                    result = profile
+            if conflict_cb is not None:
+                with contextlib.suppress(Exception):
+                    conflict_cb("resolved real Comfy Cloud account differs from locked agent owner")
+            return result
+
+        with self._user_profile_lock:
+            if self._served_owner_profile is None:
+                self._served_owner_profile = self.user_profile
+            return self.user_profile
 
     async def _dispatch_cloud_http(
         self,
@@ -1491,7 +1575,7 @@ def create_loopback_gate_middleware(
                     )
             new_reader = aiohttp_streams.StreamReader(
                 cloned._protocol,
-                2**16,
+                max(2**16, len(raw_body) + 4096),
                 loop=asyncio.get_running_loop(),
             )
             new_reader.feed_data(raw_body)
@@ -1518,9 +1602,55 @@ class PodAgentTunnelManager:
         self.local_port = local_port
         self.agent_key = ensure_agent_key(self.agent_dir)
         self.hub = TunnelHub(passthrough=_load_passthrough_mode(self.agent_dir))
-        self.mitm = CloudMITMProxy(self.hub, self.cert_dir)
+        self._agent_restart_lock = threading.Lock()
+        self._agent_restart_pending = False
+        self.mitm = CloudMITMProxy(
+            self.hub,
+            self.cert_dir,
+            agent_dir=self.agent_dir,
+            on_owner_conflict=self.schedule_agent_restart,
+        )
         self._shim_installed = False
         self._started = False
+
+    def schedule_agent_restart(self, reason: str = "") -> bool:
+        """Restart local comfy-agent off the event loop so it clears in-memory owner lock."""
+        try:
+            from app import agent_host  # type: ignore
+            import server  # type: ignore
+        except Exception:
+            return False
+        if getattr(agent_host, "_host", None) is None:
+            return False
+        with self._agent_restart_lock:
+            if self._agent_restart_pending:
+                return True
+            self._agent_restart_pending = True
+
+        local_port = self.local_port
+
+        def _worker() -> None:
+            try:
+                logger.info("Restarting comfy-agent (%s)...", reason or "refresh")
+                with contextlib.suppress(Exception):
+                    agent_host.stop()
+                self.mitm.reset_owner_tracking()
+                srv = getattr(server.PromptServer, "instance", None)
+                srv_loop = getattr(srv, "loop", None) if srv is not None else None
+                if srv is not None and srv_loop is not None:
+                    port = int(getattr(srv, "port", local_port) or local_port)
+                    srv_loop.call_soon_threadsafe(
+                        lambda: srv_loop.call_later(
+                            0.2,
+                            lambda: agent_host.start(srv, "http", "127.0.0.1", port),
+                        )
+                    )
+            finally:
+                with self._agent_restart_lock:
+                    self._agent_restart_pending = False
+
+        threading.Thread(target=_worker, name="rp-agent-restart", daemon=True).start()
+        return True
 
     def ensure_started(self) -> int:
         if not os.environ.get("COMFY_BIN"):
@@ -1631,6 +1761,8 @@ class PodAgentTunnelManager:
                         _save_passthrough_mode(self.agent_dir, pt)
                         if pt != prev_pt:
                             self.mitm.drop_cloud_connections()
+                            self.mitm.reset_owner_tracking()
+                            self.schedule_agent_restart("passthrough mode toggled")
                         if not pt:
                             _clear_non_anthropic_model_prefs(self.agent_dir / "agent.db")
                     else:
