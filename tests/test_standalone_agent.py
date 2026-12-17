@@ -34,6 +34,7 @@ def _load_package():
         "config",
         "pod_agent_tunnel",
         "llm_providers",
+        "llm_providers.agy_cli",
         "llm_providers.anthropic_sse",
         "llm_providers.local_openai",
         "llm_providers.opencode_cli",
@@ -59,6 +60,7 @@ def _load_package():
 _load_package()
 config_mod = sys.modules["web_terminal_pkg.config"]
 tunnel_mod = sys.modules["web_terminal_pkg.pod_agent_tunnel"]
+agy_mod = sys.modules["web_terminal_pkg.llm_providers.agy_cli"]
 opencode_mod = sys.modules["web_terminal_pkg.llm_providers.opencode_cli"]
 router_mod = sys.modules["web_terminal_pkg.llm_providers.router"]
 standalone_mod = sys.modules["web_terminal_pkg.standalone_agent"]
@@ -474,6 +476,68 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
             0,
             msg=f"test_guest_auth.js failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
         )
+
+    def test_agy_should_pass_effort_flag(self):
+        avail = ["gemini-4-neon-high", "gemini-4-neon-low", "gemini-pro-orchestrator-neon"]
+        self.assertFalse(agy_mod._should_pass_effort_flag("gemini-pro-orchestrator-neon", "high", avail))
+        self.assertFalse(agy_mod._should_pass_effort_flag("gemini-4-neon-high", "high", avail))
+        self.assertTrue(agy_mod._should_pass_effort_flag("custom-non-suffixed-model", "high", []))
+
+    async def test_agy_stream_omits_effort_and_retries_transient_errors(self):
+        avail = [
+            {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
+            {"id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)"},
+        ]
+        body = {"messages": [{"role": "user", "content": "hi"}]}
+
+        # 1. Orchestrator model with stale reasoning="high": must NOT pass --effort
+        calls_no_effort: list[list[str]] = []
+
+        async def _exec_ok(*args, **_kwargs):
+            calls_no_effort.append(list(args))
+            proc = mock.Mock()
+            proc.returncode = 0
+            proc.communicate = mock.AsyncMock(return_value=(b"OK_ORCH", b""))
+            return proc
+
+        with (
+            mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/bin/agy"),
+            mock.patch.object(agy_mod, "list_agy_models", return_value=avail),
+            mock.patch.object(asyncio, "create_subprocess_exec", side_effect=_exec_ok),
+        ):
+            chunks = [c async for c in agy_mod.stream_agy_turn(body, model="gemini-pro-orchestrator-neon", reasoning="high")]
+        self.assertEqual(len(calls_no_effort), 1)
+        self.assertNotIn("--effort", calls_no_effort[0])
+        self.assertIn("OK_ORCH", "".join(chunks))
+
+        # 2. If --effort fails with '--effort is not supported', strip it and retry; also retry on empty conversation id
+        calls_retry: list[list[str]] = []
+        responses = [
+            (1, b"", b"error: --effort is not supported for model custom-model"),
+            (1, b"", b"error: failed to start conversation: backend returned an empty conversation id"),
+            (0, b"RECOVERED", b""),
+        ]
+
+        async def _exec_retry(*args, **_kwargs):
+            calls_retry.append(list(args))
+            rc, out_b, err_b = responses.pop(0)
+            proc = mock.Mock()
+            proc.returncode = rc
+            proc.communicate = mock.AsyncMock(return_value=(out_b, err_b))
+            return proc
+
+        with (
+            mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/bin/agy"),
+            mock.patch.object(agy_mod, "list_agy_models", return_value=[]),
+            mock.patch.object(asyncio, "create_subprocess_exec", side_effect=_exec_retry),
+            mock.patch.object(asyncio, "sleep", new=mock.AsyncMock(return_value=None)),
+        ):
+            chunks2 = [c async for c in agy_mod.stream_agy_turn(body, model="custom-model", reasoning="high")]
+        self.assertEqual(len(calls_retry), 3)
+        self.assertIn("--effort", calls_retry[0])
+        self.assertNotIn("--effort", calls_retry[1])
+        self.assertNotIn("--effort", calls_retry[2])
+        self.assertIn("RECOVERED", "".join(chunks2))
 
 
 if __name__ == "__main__":

@@ -460,6 +460,8 @@
                 } else if (nextReasoning && g.tiers.indexOf(nextReasoning) === -1) {
                   nextReasoning = "";
                 }
+              } else if (!ALL_EFFORT_PROVIDERS[selProvId]) {
+                nextReasoning = "";
               }
               selectAll(selProvId, targetRaw, nextReasoning, false);
             }

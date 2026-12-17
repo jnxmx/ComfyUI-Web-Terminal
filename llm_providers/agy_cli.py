@@ -23,6 +23,8 @@ DEFAULT_AGY_MODELS: list[dict[str, str]] = [
     {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"},
     {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)"},
 ]
+_TIER_SUFFIXES = ("-low", "-medium", "-high", "-xhigh")
+_EFFORT_VALUES = frozenset({"low", "medium", "high", "xhigh"})
 
 
 def resolve_agy_bin() -> Optional[str]:
@@ -88,9 +90,8 @@ def _apply_reasoning_variant(model_id: str, reasoning: str, available_ids: list[
     """Resolve suffix-encoded reasoning variant (e.g. -low/-medium/-high/-xhigh) when available."""
     if not reasoning or not model_id:
         return model_id
-    tiers = ("-low", "-medium", "-high", "-xhigh")
     base = model_id
-    for suffix in tiers:
+    for suffix in _TIER_SUFFIXES:
         if base.endswith(suffix):
             base = base[: -len(suffix)]
             break
@@ -98,6 +99,61 @@ def _apply_reasoning_variant(model_id: str, reasoning: str, available_ids: list[
     if candidate in available_ids:
         return candidate
     return model_id
+
+
+def _should_pass_effort_flag(
+    selected_model: str,
+    reasoning: str,
+    available_ids: list[str],
+) -> bool:
+    """Return True only when --effort should be passed separately from --model."""
+    if reasoning not in _EFFORT_VALUES:
+        return False
+    if any(selected_model.endswith(suffix) for suffix in _TIER_SUFFIXES):
+        return False
+    if available_ids and not any(f"{selected_model}{suffix}" in available_ids for suffix in _TIER_SUFFIXES):
+        return False
+    return True
+
+
+def _strip_effort_flag(args: list[str]) -> list[str]:
+    """Return a copy of args without any `--effort <val>` pair."""
+    out: list[str] = []
+    skip_next = False
+    for item in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if item == "--effort":
+            skip_next = True
+            continue
+        out.append(item)
+    return out
+
+
+async def _run_agy_once(
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[int, str, str]:
+    """Execute agy once and return (returncode, stdout_text, stderr_text)."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=str(cwd),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout_bytes, stderr_bytes = await proc.communicate()
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    out_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+    err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    return int(proc.returncode or 0), out_text, err_text
 
 
 async def stream_agy_turn(
@@ -133,27 +189,22 @@ async def stream_agy_turn(
             "--model",
             selected_model,
         ]
-        if reasoning in ("low", "medium", "high", "xhigh"):
+        if _should_pass_effort_flag(selected_model, reasoning, avail_ids):
             args.extend(["--effort", reasoning])
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(tmp_dir),
-            env=build_clean_subprocess_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            stdout_bytes, stderr_bytes = await proc.communicate()
-        except asyncio.CancelledError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise
 
-    out_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-    err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0 and not out_text:
-        raise RuntimeError(f"agy exited with {proc.returncode}: {err_text[:300]}")
+        env = build_clean_subprocess_env()
+        rc, out_text, err_text = await _run_agy_once(args, tmp_dir, env)
+
+        if rc != 0 and not out_text and "--effort" in args and "--effort is not supported" in err_text.lower():
+            args = _strip_effort_flag(args)
+            rc, out_text, err_text = await _run_agy_once(args, tmp_dir, env)
+
+        if rc != 0 and not out_text and "empty conversation id" in err_text.lower():
+            await asyncio.sleep(0.8)
+            rc, out_text, err_text = await _run_agy_once(args, tmp_dir, env)
+
+    if rc != 0 and not out_text:
+        raise RuntimeError(f"agy exited with {rc}: {err_text[:300]}")
 
     for block in parse_cli_tool_calls(out_text):
         if block["type"] == "tool_use":
