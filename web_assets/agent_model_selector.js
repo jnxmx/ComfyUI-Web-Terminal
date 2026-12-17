@@ -233,6 +233,9 @@
             data.selected || {}
           );
           providersState.providers = Array.isArray(data.providers) ? data.providers : [];
+          if (providersState.selected.provider && providersState.selected.provider !== "comfy_cloud") {
+            ensureGuestAuthScript();
+          }
           var curProv = findProvider(providersState.selected.provider);
           var readyProvs = providersState.providers.filter(isProviderReady);
           if (!isProviderReady(curProv) && readyProvs.length > 0) {
@@ -249,13 +252,26 @@
       .catch(function () {});
   }
 
+  function ensureGuestAuthScript() {
+    window.__rpGuestDisabled = false;
+    if (window.__rpGuestAuthInstalled) return;
+    var existing = document.querySelector('script[src="/__rp_bridge/guest_auth.js"]');
+    if (existing) return;
+    var sc = document.createElement("script");
+    sc.src = "/__rp_bridge/guest_auth.js";
+    (document.head || document.documentElement).appendChild(sc);
+  }
+
   function selectAll(providerId, modelId, reasoningId, keepMenuOpen) {
     if (providerId === "comfy_cloud") {
+      window.__rpGuestDisabled = true;
       try {
         if (window.localStorage.getItem("comfy_api_key") === "rp_guest_offline_key") {
           window.localStorage.removeItem("comfy_api_key");
         }
       } catch (_e) {}
+    } else {
+      ensureGuestAuthScript();
     }
     var payload = {
       provider: providerId,

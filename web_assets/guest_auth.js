@@ -63,6 +63,7 @@
   }
 
   function isGuestActive() {
+    if (window.__rpGuestDisabled) return false;
     try {
       var cur = window.localStorage.getItem("comfy_api_key");
       return isEmptyStoredKey(cur) || cur === GUEST_KEY;
@@ -203,7 +204,7 @@
       if (stub !== null) {
         return Promise.resolve(makeJsonResponse(stub));
       }
-      var fallbackStub = buildCloudStub(url);
+      var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(url);
       if (fallbackStub !== null) {
         return origFetch(input, init).then(
           function (resp) {

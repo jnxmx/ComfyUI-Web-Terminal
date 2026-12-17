@@ -208,7 +208,10 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                 local_port=8188,
             )
             app_off = web.Application()
-            with mock.patch.dict(os.environ, {"COMFY_REMOTE_AGENT_STANDALONE": ""}, clear=False):
+            with (
+                mock.patch.dict(os.environ, {"COMFY_REMOTE_AGENT_STANDALONE": ""}, clear=False),
+                mock.patch.object(standalone_mod, "MARKER_FILE", tmp_path / "missing.standalone_agent"),
+            ):
                 self.assertIsNone(standalone_mod.setup(app_off, mgr_off))
                 self.assertFalse(mgr_off._allow_private_remote)
 
@@ -317,6 +320,142 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(info["ready"])
         self.assertEqual(info["reason"], "Ready (opencode.json direct)")
         self.assertEqual([m["id"] for m in info["models"]], ["strata_srv/qwen-abliterated"])
+
+    async def test_remote_bridge_ws_providers_and_select_rpc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mgr = tunnel_mod.PodAgentTunnelManager(
+                agent_dir=tmp_path / "agent",
+                cert_dir=tmp_path / "certs",
+                local_port=8188,
+            )
+            mgr.ensure_started = lambda: 0  # type: ignore[method-assign]
+            cfg_path = tmp_path / "standalone_cfg.json"
+            router = router_mod.LLMRouter(config_path=cfg_path)
+
+            app = web.Application()
+            mgr.register_on_app(app)
+            with (
+                mock.patch.dict(os.environ, {"COMFY_REMOTE_AGENT_STANDALONE": "1"}, clear=False),
+                mock.patch.object(
+                    router,
+                    "list_providers",
+                    return_value={
+                        "ok": True,
+                        "selected": {"provider": "comfy_cloud", "model": "", "reasoning": ""},
+                        "providers": [{"id": "comfy_cloud", "label": "Comfy Cloud (Native)", "ready": True, "models": []}],
+                    },
+                ),
+            ):
+                standalone_mod.setup(app, mgr, router=router)
+                async with TestClient(TestServer(app)) as client:
+                    # 1. Status accessible in standalone mode without X-RP-Agent-Key
+                    st0 = await client.get("/__rp_llm_tunnel/status")
+                    self.assertEqual(st0.status, 200)
+                    st0_json = await st0.json()
+                    self.assertTrue(st0_json["ok"])
+                    self.assertFalse(st0_json["tunnelConnected"])
+                    self.assertFalse(st0_json["providersRpc"])
+
+                    # 2. Connect remote bridge over WS without X-RP-Agent-Key
+                    remote_selection = {"provider": "comfy_cloud", "model": "", "reasoning": ""}
+
+                    async def _bridge_loop(ws_client):
+                        await ws_client.send_str(
+                            json.dumps(
+                                {
+                                    "type": "bridge_hello",
+                                    "client": "test-mac-bridge",
+                                    "capabilities": ["providers_rpc"],
+                                }
+                            )
+                        )
+                        async for msg in ws_client:
+                            if msg.type != aiohttp.WSMsgType.TEXT:
+                                break
+                            frame = json.loads(msg.data)
+                            ftype = frame.get("type")
+                            if ftype == "providers_request":
+                                await ws_client.send_str(
+                                    json.dumps(
+                                        {
+                                            "type": "providers_response",
+                                            "id": frame["id"],
+                                            "data": {
+                                                "ok": True,
+                                                "selected": dict(remote_selection),
+                                                "providers": [
+                                                    {"id": "comfy_cloud", "label": "Comfy Cloud (Native)", "ready": True, "models": []},
+                                                    {
+                                                        "id": "antigravity",
+                                                        "label": "Antigravity (agy)",
+                                                        "ready": True,
+                                                        "models": [{"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)"}],
+                                                    },
+                                                ],
+                                            },
+                                        }
+                                    )
+                                )
+                            elif ftype == "select_request":
+                                remote_selection["provider"] = frame.get("provider") or "comfy_cloud"
+                                remote_selection["model"] = frame.get("model") or ""
+                                remote_selection["reasoning"] = frame.get("reasoning") or ""
+                                await ws_client.send_str(
+                                    json.dumps(
+                                        {
+                                            "type": "select_response",
+                                            "id": frame["id"],
+                                            "data": {"ok": True, "selected": dict(remote_selection)},
+                                        }
+                                    )
+                                )
+
+                    async with client.ws_connect("/__rp_llm_tunnel") as ws_client:
+                        bridge_task = asyncio.create_task(_bridge_loop(ws_client))
+                        try:
+                            # Wait for bridge_hello to register providers_rpc
+                            for _ in range(30):
+                                if mgr.hub.supports_providers_rpc:
+                                    break
+                                await asyncio.sleep(0.02)
+                            self.assertTrue(mgr.hub.supports_providers_rpc)
+
+                            st1 = await client.get("/__rp_llm_tunnel/status")
+                            st1_json = await st1.json()
+                            self.assertTrue(st1_json["tunnelConnected"])
+                            self.assertTrue(st1_json["providersRpc"])
+
+                            # 3. GET providers delegates to remote bridge
+                            r_prov = await client.get("/__rp_bridge/llm/providers")
+                            self.assertEqual(r_prov.status, 200)
+                            prov_json = await r_prov.json()
+                            agy = next(p for p in prov_json["providers"] if p["id"] == "antigravity")
+                            self.assertTrue(agy["ready"])
+
+                            # 4. POST select delegates to remote bridge & switches passthrough=False
+                            r_sel = await client.post(
+                                "/__rp_bridge/llm/select",
+                                json={"provider": "antigravity", "model": "gemini-4-neon-high", "reasoning": ""},
+                            )
+                            self.assertEqual(r_sel.status, 200)
+                            sel_json = await r_sel.json()
+                            self.assertEqual(sel_json["selected"]["provider"], "antigravity")
+                            self.assertFalse(mgr.hub.passthrough)
+                        finally:
+                            await ws_client.close()
+                            await bridge_task
+
+                    # 5. After disconnect, GET providers falls back cleanly to local router
+                    for _ in range(30):
+                        if not mgr.hub.supports_providers_rpc:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertFalse(mgr.hub.supports_providers_rpc)
+                    r_fallback = await client.get("/__rp_bridge/llm/providers")
+                    self.assertEqual(r_fallback.status, 200)
+                    fb_json = await r_fallback.json()
+                    self.assertEqual([p["id"] for p in fb_json["providers"]], ["comfy_cloud"])
 
 
 if __name__ == "__main__":

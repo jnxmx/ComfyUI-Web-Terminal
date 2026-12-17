@@ -348,6 +348,8 @@ class TunnelHub:
         self._pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = {}
         self._local_handler: Optional[Callable[[dict[str, Any]], Any]] = None
         self._local_tasks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
+        self._remote_capabilities: set[str] = set()
+        self._rpc_pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = {}
 
     def set_local_handler(self, handler: Optional[Callable[[dict[str, Any]], Any]]) -> None:
         with self._lock:
@@ -367,25 +369,54 @@ class TunnelHub:
         with self._lock:
             return self._ws is not None and not self._ws.closed and self._main_loop is not None
 
+    @property
+    def supports_providers_rpc(self) -> bool:
+        with self._lock:
+            return (
+                self._ws is not None
+                and not self._ws.closed
+                and self._main_loop is not None
+                and "providers_rpc" in self._remote_capabilities
+            )
+
+    def set_remote_capabilities(self, caps: Any) -> None:
+        clean: set[str] = set()
+        if isinstance(caps, (list, tuple, set)):
+            for item in caps:
+                if isinstance(item, str) and item.strip():
+                    clean.add(item.strip())
+        with self._lock:
+            self._remote_capabilities = clean
+
     def register_ws(self, loop: asyncio.AbstractEventLoop, ws: web.WebSocketResponse) -> Optional[web.WebSocketResponse]:
         with self._lock:
             old = self._ws
             self._main_loop = loop
             self._ws = ws
+            self._remote_capabilities = set()
             return old if old is not ws else None
 
     def unregister_ws(self, ws: web.WebSocketResponse) -> None:
         pending_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        rpc_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = []
         with self._lock:
             if self._ws is ws:
                 self._ws = None
+                self._remote_capabilities = set()
                 pending_items = list(self._pending.values())
                 self._pending.clear()
+                rpc_items = list(self._rpc_pending.values())
+                self._rpc_pending.clear()
         for p_loop, queue in pending_items:
             with contextlib.suppress(Exception):
                 p_loop.call_soon_threadsafe(
                     queue.put_nowait,
                     {"type": "llm_error", "status": 503, "message": "Desktop LLM tunnel disconnected"},
+                )
+        for r_loop, fut in rpc_items:
+            with contextlib.suppress(Exception):
+                r_loop.call_soon_threadsafe(
+                    lambda f=fut: None if f.done() else f.set_exception(RuntimeError("Desktop LLM tunnel disconnected"))
                 )
 
     def start_request(
@@ -461,13 +492,60 @@ class TunnelHub:
                     main_loop,
                 )
 
+    async def request_rpc(
+        self,
+        req_type: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float = 30.0,
+    ) -> dict[str, Any]:
+        loop = asyncio.get_running_loop()
+        rpc_id = uuid.uuid4().hex
+        fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        with self._lock:
+            ws = self._ws
+            main_loop = self._main_loop
+            if ws is None or ws.closed or main_loop is None:
+                raise RuntimeError("Desktop LLM tunnel is not connected")
+            self._rpc_pending[rpc_id] = (loop, fut)
+
+        msg_str = json.dumps({"type": req_type, "id": rpc_id, **payload})
+        try:
+            if main_loop is loop:
+                if ws.closed:
+                    raise RuntimeError("WebSocket closed")
+                await ws.send_str(msg_str)
+            else:
+                async def _send() -> None:
+                    if ws.closed:
+                        raise RuntimeError("WebSocket closed")
+                    await ws.send_str(msg_str)
+
+                send_fut = asyncio.run_coroutine_threadsafe(_send(), main_loop)
+                await asyncio.wrap_future(send_fut)
+            return await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            with self._lock:
+                self._rpc_pending.pop(rpc_id, None)
+
     def dispatch_ws_frame(self, frame: dict[str, Any]) -> None:
         req_id = str(frame.get("id") or "")
         if not req_id:
             return
+        ftype = frame.get("type")
+        if ftype in ("providers_response", "select_response"):
+            with self._lock:
+                rpc_entry = self._rpc_pending.pop(req_id, None)
+            if rpc_entry is not None:
+                r_loop, fut = rpc_entry
+                with contextlib.suppress(Exception):
+                    r_loop.call_soon_threadsafe(
+                        lambda f=fut, data=frame: None if f.done() else f.set_result(data)
+                    )
+            return
         with self._lock:
             entry = self._pending.get(req_id)
-            if frame.get("type") in ("llm_done", "llm_error"):
+            if ftype in ("llm_done", "llm_error"):
                 self._pending.pop(req_id, None)
         if entry is None:
             return
@@ -1866,8 +1944,17 @@ class PodAgentTunnelManager:
             return web.json_response({"error": "Forbidden"}, status=403)
         return None
 
+    def _require_key_or_standalone(self, request: web.Request) -> Optional[web.Response]:
+        provided = request.headers.get(AGENT_KEY_HEADER, "")
+        if provided and hmac.compare_digest(provided, self.agent_key):
+            return None
+        has_forwarded = any(h.lower() in _FORWARDED_HEADER_KEYS for h in request.headers)
+        if self._allow_private_remote and not has_forwarded and is_trusted_private_remote(request.remote):
+            return None
+        return web.json_response({"error": "Forbidden"}, status=403)
+
     async def handle_status(self, request: web.Request) -> web.Response:
-        denied = self._require_key(request)
+        denied = self._require_key_or_standalone(request)
         if denied is not None:
             return denied
         return web.json_response(
@@ -1875,6 +1962,7 @@ class PodAgentTunnelManager:
                 "ok": True,
                 "version": TUNNEL_VERSION,
                 "tunnelConnected": self.hub.is_connected,
+                "providersRpc": self.hub.supports_providers_rpc,
                 "passthrough": self.hub.passthrough,
                 "mitmPort": self.mitm.port,
                 "standalone": self._allow_private_remote,
@@ -1883,7 +1971,7 @@ class PodAgentTunnelManager:
         )
 
     async def handle_ws_tunnel(self, request: web.Request) -> web.StreamResponse:
-        denied = self._require_key(request)
+        denied = self._require_key_or_standalone(request)
         if denied is not None:
             return denied
         ws = web.WebSocketResponse(max_msg_size=16 * 1024 * 1024, heartbeat=30)
@@ -1902,9 +1990,13 @@ class PodAgentTunnelManager:
                         continue
                     if not isinstance(frame, dict):
                         continue
-                    if frame.get("type") == "ping":
+                    ftype = frame.get("type")
+                    if ftype == "ping":
                         await ws.send_str(json.dumps({"type": "pong"}))
-                    elif frame.get("type") == "set_mode":
+                    elif ftype == "bridge_hello":
+                        self.hub.set_remote_capabilities(frame.get("capabilities"))
+                        await ws.send_str(json.dumps({"type": "bridge_welcome", "version": TUNNEL_VERSION}))
+                    elif ftype == "set_mode":
                         pt = bool(frame.get("passthrough"))
                         self.apply_passthrough_mode(pt, reason="passthrough mode toggled", restart_if_changed=True)
                     else:

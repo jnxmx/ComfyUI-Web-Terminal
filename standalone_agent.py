@@ -206,6 +206,14 @@ def setup(
         if not _is_allowed_standalone_request(request):
             return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
         force = str(request.query.get("refresh") or "").strip().lower() in _TRUTHY_VALUES
+        if manager.hub.supports_providers_rpc:
+            try:
+                resp = await manager.hub.request_rpc("providers_request", {"force": force}, timeout=30.0)
+                data = resp.get("data")
+                if isinstance(data, dict):
+                    return web.json_response(data, headers={"Cache-Control": "no-store"})
+            except Exception as exc:
+                logger.warning("Remote bridge providers RPC failed; falling back to local router: %s", exc)
         data = await llm_router.list_providers_async(force=force)
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 
@@ -218,10 +226,34 @@ def setup(
             return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
         if not isinstance(payload, dict):
             return web.json_response({"ok": False, "error": "JSON object required"}, status=400)
+        req_provider = str(payload.get("provider") or "")
+        req_model = str(payload.get("model") or "")
+        req_reasoning = str(payload.get("reasoning") or "")
+        if manager.hub.supports_providers_rpc:
+            try:
+                resp = await manager.hub.request_rpc(
+                    "select_request",
+                    {
+                        "provider": req_provider,
+                        "model": req_model,
+                        "reasoning": req_reasoning,
+                    },
+                    timeout=10.0,
+                )
+                data = resp.get("data")
+                if isinstance(data, dict) and isinstance(data.get("selected"), dict):
+                    manager.apply_passthrough_mode(
+                        data["selected"].get("provider") == "comfy_cloud",
+                        reason="remote bridge backend switch",
+                        restart_if_changed=True,
+                    )
+                    return web.json_response(data, headers={"Cache-Control": "no-store"})
+            except Exception as exc:
+                logger.warning("Remote bridge select RPC failed; falling back to local router: %s", exc)
         selected = llm_router.set_selection(
-            str(payload.get("provider") or ""),
-            model=str(payload.get("model") or ""),
-            reasoning=str(payload.get("reasoning") or ""),
+            req_provider,
+            model=req_model,
+            reasoning=req_reasoning,
         )
         manager.apply_passthrough_mode(
             selected["provider"] == "comfy_cloud",
