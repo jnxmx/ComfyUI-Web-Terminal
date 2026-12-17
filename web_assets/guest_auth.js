@@ -377,9 +377,29 @@
     return null;
   }
 
+  function isAlwaysStubbedPath(rawUrl) {
+    var u = parseTargetUrl(rawUrl);
+    if (!u) return false;
+    var host = (u.hostname || "").toLowerCase();
+    var path = u.pathname || "/";
+    var isCloudHost = !!CLOUD_HOSTS[host];
+    var isSameOrigin = u.origin === window.location.origin;
+    if (!isCloudHost && !isSameOrigin) return false;
+    return path === "/api/global-settings" || path.indexOf("/api/global-settings/") === 0;
+  }
+
   function matchGuestStub(rawUrl, reqIdentity, reqBody) {
     if (!isGuestActive()) return null;
     return buildCloudStub(rawUrl, reqIdentity, reqBody);
+  }
+
+  function matchImmediateStub(rawUrl, reqIdentity, reqBody) {
+    var guestStub = matchGuestStub(rawUrl, reqIdentity, reqBody);
+    if (guestStub !== null) return guestStub;
+    if (!window.__rpGuestDisabled && isAlwaysStubbedPath(rawUrl)) {
+      return buildCloudStub(rawUrl, reqIdentity, reqBody);
+    }
+    return null;
   }
 
   function makeJsonResponse(stub) {
@@ -391,6 +411,61 @@
         "Cache-Control": "no-store"
       }
     });
+  }
+
+  function formatFetchHeadersText(headers) {
+    if (!headers || typeof headers.forEach !== "function") {
+      return "content-type: application/json\r\ncache-control: no-store\r\n";
+    }
+    var lines = [];
+    headers.forEach(function (val, key) {
+      lines.push(String(key).toLowerCase() + ": " + String(val));
+    });
+    return lines.length ? (lines.join("\r\n") + "\r\n") : "content-type: application/json\r\n";
+  }
+
+  function applyXhrResponse(self, status, statusText, jsonStr, parsedObj, hdrText) {
+    var finalHeaders = hdrText || "content-type: application/json\r\ncache-control: no-store\r\n";
+    try {
+      Object.defineProperty(self, "readyState", { configurable: true, get: function () { return 4; } });
+      Object.defineProperty(self, "status", { configurable: true, get: function () { return status; } });
+      Object.defineProperty(self, "statusText", { configurable: true, get: function () { return statusText; } });
+      Object.defineProperty(self, "responseURL", { configurable: true, get: function () { return String(self.__rpUrl || ""); } });
+      Object.defineProperty(self, "responseText", { configurable: true, get: function () { return jsonStr; } });
+      Object.defineProperty(self, "response", {
+        configurable: true,
+        get: function () {
+          return self.responseType === "json" ? parsedObj : jsonStr;
+        }
+      });
+    } catch (_e) {}
+
+    self.getAllResponseHeaders = function () {
+      return finalHeaders;
+    };
+    self.getResponseHeader = function (name) {
+      var lk = String(name || "").toLowerCase();
+      var lines = finalHeaders.split(/\r?\n/);
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        var sep = line.indexOf(":");
+        if (sep > 0 && line.slice(0, sep).trim().toLowerCase() === lk) {
+          return line.slice(sep + 1).trim();
+        }
+      }
+      return null;
+    };
+  }
+
+  function dispatchXhrEvents(self) {
+    try {
+      if (typeof self.onreadystatechange === "function") self.onreadystatechange(new Event("readystatechange"));
+      if (typeof self.dispatchEvent === "function") self.dispatchEvent(new Event("readystatechange"));
+      if (typeof self.onload === "function") self.onload(new ProgressEvent("load"));
+      if (typeof self.dispatchEvent === "function") self.dispatchEvent(new ProgressEvent("load"));
+      if (typeof self.onloadend === "function") self.onloadend(new ProgressEvent("loadend"));
+      if (typeof self.dispatchEvent === "function") self.dispatchEvent(new ProgressEvent("loadend"));
+    } catch (_err) {}
   }
 
   ensureGuestKey();
@@ -406,7 +481,7 @@
       var reqHeaders = (init && init.headers) || (input && typeof input === "object" && input.headers) || null;
       var reqBody = (init && init.body) || null;
       var reqIdentity = extractIdentityFromHeaders(reqHeaders);
-      var stub = matchGuestStub(url, reqIdentity, reqBody);
+      var stub = matchImmediateStub(url, reqIdentity, reqBody);
       if (stub !== null) {
         return Promise.resolve(makeJsonResponse(stub));
       }
@@ -414,7 +489,7 @@
       if (fallbackStub !== null) {
         return origFetch(input, init).then(
           function (resp) {
-            if (!resp || resp.status === 401 || resp.status === 403 || resp.status >= 500) {
+            if (!resp || !resp.ok) {
               return makeJsonResponse(fallbackStub);
             }
             return resp;
@@ -455,49 +530,113 @@
 
     XHR.prototype.send = function (body) {
       var reqIdentity = extractIdentityFromHeaders(this.__rpHeaders);
-      var stub = matchGuestStub(this.__rpUrl, reqIdentity, body);
-      if (stub === null) {
+      var stub = matchImmediateStub(this.__rpUrl, reqIdentity, body);
+      if (stub !== null) {
+        this.__rpStubbed = true;
+        var selfImmediate = this;
+        applyXhrResponse(
+          selfImmediate,
+          200,
+          "OK",
+          JSON.stringify(stub),
+          stub,
+          "content-type: application/json\r\ncache-control: no-store\r\n"
+        );
+        setTimeout(function () {
+          dispatchXhrEvents(selfImmediate);
+        }, 0);
+        return;
+      }
+
+      var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(this.__rpUrl, reqIdentity, body);
+      if (fallbackStub === null) {
         return origSend.apply(this, arguments);
       }
+
       this.__rpStubbed = true;
       var self = this;
-      var jsonStr = JSON.stringify(stub);
-      var hdrText = "content-type: application/json\r\ncache-control: no-store\r\n";
+      var deliverFallback = function () {
+        applyXhrResponse(
+          self,
+          200,
+          "OK",
+          JSON.stringify(fallbackStub),
+          fallbackStub,
+          "content-type: application/json\r\ncache-control: no-store\r\n"
+        );
+        dispatchXhrEvents(self);
+      };
 
-      try {
-        Object.defineProperty(self, "readyState", { configurable: true, get: function () { return 4; } });
-        Object.defineProperty(self, "status", { configurable: true, get: function () { return 200; } });
-        Object.defineProperty(self, "statusText", { configurable: true, get: function () { return "OK"; } });
-        Object.defineProperty(self, "responseURL", { configurable: true, get: function () { return String(self.__rpUrl || ""); } });
-        Object.defineProperty(self, "responseText", { configurable: true, get: function () { return jsonStr; } });
-        Object.defineProperty(self, "response", {
-          configurable: true,
-          get: function () {
-            return self.responseType === "json" ? stub : jsonStr;
+      if (!origFetch) {
+        setTimeout(deliverFallback, 0);
+        return;
+      }
+
+      var aborted = false;
+      var controller = typeof AbortController === "function" ? new AbortController() : null;
+      var origAbort = typeof self.abort === "function" ? self.abort.bind(self) : null;
+      self.abort = function () {
+        aborted = true;
+        if (controller) {
+          try { controller.abort(); } catch (_e) {}
+        }
+        if (origAbort) {
+          try { origAbort(); } catch (_e) {}
+        }
+      };
+
+      var method = String(self.__rpMethod || "GET").toUpperCase();
+      var fetchOpts = {
+        method: method,
+        headers: self.__rpHeaders || {},
+        credentials: self.withCredentials ? "include" : "omit"
+      };
+      if (method !== "GET" && method !== "HEAD" && body !== undefined && body !== null) {
+        fetchOpts.body = body;
+      }
+      if (controller) {
+        fetchOpts.signal = controller.signal;
+      }
+
+      origFetch(self.__rpUrl, fetchOpts).then(
+        function (resp) {
+          if (aborted) return;
+          if (!resp || !resp.ok) {
+            deliverFallback();
+            return;
           }
-        });
-      } catch (_e) {}
-
-      self.getAllResponseHeaders = function () {
-        return hdrText;
-      };
-      self.getResponseHeader = function (name) {
-        var lk = String(name || "").toLowerCase();
-        if (lk === "content-type") return "application/json";
-        if (lk === "cache-control") return "no-store";
-        return null;
-      };
-
-      setTimeout(function () {
-        try {
-          if (typeof self.onreadystatechange === "function") self.onreadystatechange(new Event("readystatechange"));
-          self.dispatchEvent(new Event("readystatechange"));
-          if (typeof self.onload === "function") self.onload(new ProgressEvent("load"));
-          self.dispatchEvent(new ProgressEvent("load"));
-          if (typeof self.onloadend === "function") self.onloadend(new ProgressEvent("loadend"));
-          self.dispatchEvent(new ProgressEvent("loadend"));
-        } catch (_err) {}
-      }, 0);
+          resp.text().then(
+            function (txt) {
+              if (aborted) return;
+              var parsed = null;
+              try {
+                parsed = JSON.parse(txt);
+              } catch (_e) {
+                parsed = null;
+              }
+              if (!parsed || typeof parsed !== "object") {
+                deliverFallback();
+                return;
+              }
+              applyXhrResponse(
+                self,
+                resp.status,
+                resp.statusText || "OK",
+                txt,
+                parsed,
+                formatFetchHeadersText(resp.headers)
+              );
+              dispatchXhrEvents(self);
+            },
+            function () {
+              if (!aborted) deliverFallback();
+            }
+          );
+        },
+        function () {
+          if (!aborted) deliverFallback();
+        }
+      );
     };
   }
 })();

@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import ssl
+import subprocess
 import sys
 import tempfile
 import types
@@ -457,6 +458,22 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r_fallback.status, 200)
                     fb_json = await r_fallback.json()
                     self.assertEqual([p["id"] for p in fb_json["providers"]], ["comfy_cloud"])
+
+    @unittest.skipUnless(shutil.which("node"), "node required for guest_auth.js unit tests")
+    def test_guest_auth_js_unit_suite(self):
+        test_script = REPO_ROOT / "tests" / "test_guest_auth.js"
+        res = subprocess.run(
+            ["node", str(test_script)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            msg=f"test_guest_auth.js failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+        )
 
 
 if __name__ == "__main__":
