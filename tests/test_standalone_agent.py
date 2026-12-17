@@ -1,0 +1,282 @@
+"""Tests for ComfyUI-Web-Terminal opt-in standalone remote agent & private-IP gate."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import shutil
+import ssl
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer, make_mocked_request
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_package():
+    pkg_name = "web_terminal_pkg"
+    if pkg_name in sys.modules:
+        return sys.modules[pkg_name]
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(REPO_ROOT)]
+    sys.modules[pkg_name] = pkg
+    for sub in (
+        "config",
+        "pod_agent_tunnel",
+        "llm_providers",
+        "llm_providers.anthropic_sse",
+        "llm_providers.local_openai",
+        "llm_providers.opencode_cli",
+        "llm_providers.router",
+        "standalone_agent",
+    ):
+        parts = sub.split(".")
+        target = REPO_ROOT.joinpath(*parts)
+        file_path = target / "__init__.py" if target.is_dir() else target.with_suffix(".py")
+        full_name = f"{pkg_name}.{sub}"
+        spec = importlib.util.spec_from_file_location(
+            full_name,
+            file_path,
+            submodule_search_locations=[str(target)] if target.is_dir() else None,
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[full_name] = mod
+        spec.loader.exec_module(mod)
+    return pkg
+
+
+_load_package()
+config_mod = sys.modules["web_terminal_pkg.config"]
+tunnel_mod = sys.modules["web_terminal_pkg.pod_agent_tunnel"]
+router_mod = sys.modules["web_terminal_pkg.llm_providers.router"]
+standalone_mod = sys.modules["web_terminal_pkg.standalone_agent"]
+
+
+class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
+    def test_is_trusted_private_remote(self):
+        for good in (
+            "127.0.0.1",
+            "::1",
+            "192.168.1.42",
+            "10.0.0.5",
+            "172.16.0.10",
+            "100.64.0.1",
+            "100.79.42.120",
+            "100.127.255.254",
+            "::ffff:192.168.1.5",
+            "::ffff:100.79.42.120",
+            "fd7a:115c:a1e0::1",
+        ):
+            self.assertTrue(tunnel_mod.is_trusted_private_remote(good), msg=f"expected private: {good}")
+
+        for bad in (
+            None,
+            "",
+            "0.0.0.0",
+            "::",
+            "8.8.8.8",
+            "1.1.1.1",
+            "100.128.0.1",
+            "2001:4860:4860::8888",
+            "::ffff:8.8.8.8",
+            "not-an-ip",
+        ):
+            self.assertFalse(tunnel_mod.is_trusted_private_remote(bad), msg=f"expected untrusted: {bad}")
+
+    async def test_loopback_gate_private_remote_vs_default_and_forwarded(self):
+        agent_key = "rp_test_agent_key_12345678901234"
+        hub = tunnel_mod.TunnelHub(passthrough=False)
+        allow_flag = {"on": False}
+        mw = tunnel_mod.create_loopback_gate_middleware(
+            agent_key,
+            local_port=8188,
+            hub=hub,
+            allow_private_remote_fn=lambda: allow_flag["on"],
+        )
+        seen_headers: list[tuple[str, str, str]] = []
+
+        async def _ok_handler(request: web.Request) -> web.Response:
+            seen_headers.append((request.host, request.headers.get("Origin", ""), str(request.remote)))
+            return web.json_response({"ok": True})
+
+        def _make_req(method: str, path: str, headers: dict[str, str], ip: str) -> web.Request:
+            fake_transport = mock.Mock()
+            fake_transport.get_extra_info.side_effect = (
+                lambda name, default=None: (ip, 51234) if name == "peername" else default
+            )
+            return make_mocked_request(method, path, headers=headers, transport=fake_transport)
+
+        # 1. Default (RunPod mode, allow_private_remote=False): Tailscale IP without key -> 403
+        req_ts_denied = _make_req(
+            "GET",
+            "/api/agent/run-mode",
+            {"Host": "100.79.42.120:8188"},
+            "100.79.42.120",
+        )
+        resp1 = await mw(req_ts_denied, _ok_handler)
+        self.assertEqual(resp1.status, 403)
+
+        # 2. Standalone mode (allow_private_remote=True): Tailscale & LAN IPs without key -> 200 & normalized
+        allow_flag["on"] = True
+        req_ts_ok = _make_req(
+            "POST",
+            "/api/agent/run-mode",
+            {"Host": "100.79.42.120:8188", "Origin": "http://100.79.42.120:8188"},
+            "100.79.42.120",
+        )
+        resp2 = await mw(req_ts_ok, _ok_handler)
+        self.assertEqual(resp2.status, 200)
+        self.assertEqual(seen_headers[-1], ("127.0.0.1:8188", "http://127.0.0.1:8188", "127.0.0.1"))
+
+        # 3. Standalone mode still rejects public IPs without key -> 403
+        req_pub = _make_req(
+            "GET",
+            "/api/agent/run-mode",
+            {"Host": "example.com"},
+            "203.0.113.9",
+        )
+        resp3 = await mw(req_pub, _ok_handler)
+        self.assertEqual(resp3.status, 403)
+
+        # 4. Standalone mode rejects private IP if X-Forwarded-For is present (reverse proxy) -> 403
+        req_fwd = _make_req(
+            "GET",
+            "/api/agent/run-mode",
+            {"Host": "192.168.1.5:8188", "X-Forwarded-For": "203.0.113.9"},
+            "192.168.1.5",
+        )
+        resp4 = await mw(req_fwd, _ok_handler)
+        self.assertEqual(resp4.status, 403)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required for MITM cert generation")
+    async def test_mitm_proxy_uses_local_handler_when_no_ws_tunnel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tunnel_mod.TunnelHub(passthrough=False)
+            seen_models: list[str] = []
+
+            async def _local_stream(body: dict[str, object]):
+                seen_models.append(str(body.get("model") or ""))
+                yield 'event: message_start\ndata: {"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "model": "local-test", "stop_reason": null, "usage": {"input_tokens": 1, "output_tokens": 0}}}\n\n'
+                yield 'event: content_block_start\ndata: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}\n\n'
+                yield 'event: content_block_delta\ndata: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Standalone OK"}}\n\n'
+                yield 'event: content_block_stop\ndata: {"type": "content_block_stop", "index": 0}\n\n'
+                yield 'event: message_delta\ndata: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null}, "usage": {"output_tokens": 2}}\n\n'
+                yield 'event: message_stop\ndata: {"type": "message_stop"}\n\n'
+
+            hub.set_local_handler(_local_stream)
+            mitm = tunnel_mod.CloudMITMProxy(hub, tmp_path / "certs", agent_dir=tmp_path / "agent")
+            port = mitm.start()
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=str(mitm.ca_pem))
+                proxy_url = f"http://127.0.0.1:{port}"
+                connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+                async with aiohttp.ClientSession(connector=connector) as sess:
+                    async with sess.post(
+                        "https://api.comfy.org/v1/messages",
+                        json={"model": "claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                        proxy=proxy_url,
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body_txt = await resp.text()
+                self.assertEqual(seen_models, ["claude-opus-5-5"])
+                self.assertIn("Standalone OK", body_txt)
+            finally:
+                mitm.stop()
+
+    async def test_standalone_setup_disabled_by_default_and_works_when_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            index_file = tmp_path / "index.html"
+            index_file.write_text("<html><head><title>Comfy</title></head><body><div id='app'></div></body></html>", encoding="utf-8")
+
+            # Disabled by default -> returns None and leaves allow_private_remote False
+            mgr_off = tunnel_mod.PodAgentTunnelManager(
+                agent_dir=tmp_path / "agent_off",
+                cert_dir=tmp_path / "certs_off",
+                local_port=8188,
+            )
+            app_off = web.Application()
+            with mock.patch.dict(os.environ, {"COMFY_REMOTE_AGENT_STANDALONE": ""}, clear=False):
+                self.assertIsNone(standalone_mod.setup(app_off, mgr_off))
+                self.assertFalse(mgr_off._allow_private_remote)
+
+            # Enabled via opt-in -> routes registered, FileResponse injected, selection toggles passthrough
+            mgr = tunnel_mod.PodAgentTunnelManager(
+                agent_dir=tmp_path / "agent_on",
+                cert_dir=tmp_path / "certs_on",
+                local_port=8188,
+            )
+            mgr.register_on_app = lambda _app: None  # avoid starting MITM sockets if skipped
+            cfg_path = tmp_path / "standalone_cfg.json"
+            router = router_mod.LLMRouter(config_path=cfg_path)
+
+            app = web.Application()
+            app.router.add_get("/", lambda _req: web.FileResponse(index_file))
+            with mock.patch.dict(os.environ, {"COMFY_REMOTE_AGENT_STANDALONE": "1"}, clear=False):
+                with mock.patch.object(
+                    router,
+                    "list_providers",
+                    return_value={
+                        "ok": True,
+                        "selected": router.get_selection(),
+                        "providers": [{"id": "comfy_cloud", "label": "Comfy Cloud (Native)", "ready": True, "models": []}],
+                    },
+                ):
+                    installed = standalone_mod.setup(app, mgr, router=router)
+                    self.assertIs(installed, router)
+                    self.assertTrue(mgr._allow_private_remote)
+                    self.assertTrue(mgr.hub.passthrough)
+
+                    async with TestClient(TestServer(app)) as client:
+                        # 1. HTML injection works on FileResponse
+                        r_html = await client.get("/")
+                        self.assertEqual(r_html.status, 200)
+                        html_txt = await r_html.text()
+                        self.assertIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_txt)
+                        self.assertIn('<script src="/__rp_bridge/agent_model_selector.js"></script>', html_txt)
+                        self.assertLess(html_txt.index("guest_auth.js"), html_txt.index("</head>"))
+                        self.assertLess(html_txt.index("agent_model_selector.js"), html_txt.index("</body>"))
+
+                        # 2. Static JS assets served
+                        for js_path in ("/__rp_bridge/guest_auth.js", "/__rp_bridge/agent_model_selector.js"):
+                            r_js = await client.get(js_path)
+                            self.assertEqual(r_js.status, 200)
+                            self.assertIn("javascript", r_js.headers.get("Content-Type", ""))
+
+                        # 3. Providers & select toggle passthrough
+                        r_prov = await client.get("/__rp_bridge/llm/providers")
+                        self.assertEqual(r_prov.status, 200)
+                        self.assertTrue((await r_prov.json())["ok"])
+
+                        r_sel_local = await client.post(
+                            "/__rp_bridge/llm/select",
+                            json={"provider": "opencode", "model": "japan/qwen4", "reasoning": ""},
+                        )
+                        self.assertEqual(r_sel_local.status, 200)
+                        self.assertFalse(mgr.hub.passthrough)
+
+                        r_sel_cloud = await client.post(
+                            "/__rp_bridge/llm/select",
+                            json={"provider": "comfy_cloud", "model": "", "reasoning": ""},
+                        )
+                        self.assertEqual(r_sel_cloud.status, 200)
+                        self.assertTrue(mgr.hub.passthrough)
+
+                        # 4. Forwarded proxy headers blocked with 403
+                        r_fwd = await client.get("/__rp_bridge/llm/providers", headers={"X-Forwarded-For": "203.0.113.5"})
+                        self.assertEqual(r_fwd.status, 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

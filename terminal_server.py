@@ -741,6 +741,14 @@ except Exception:
     except Exception:
         pod_agent_tunnel = None  # type: ignore
 
+try:
+    from . import standalone_agent  # type: ignore
+except Exception:
+    try:
+        import standalone_agent  # type: ignore
+    except Exception:
+        standalone_agent = None  # type: ignore
+
 
 async def api_terminal_exec(request: web.Request) -> web.Response:
     """Run a non-interactive shell command without PTY overhead and return stdout/stderr/exitCode."""
@@ -834,8 +842,14 @@ def setup(app: web.Application) -> None:
     _safe_add_route(app, "POST", "/api/terminal/exec", api_terminal_exec)
     if pod_agent_tunnel is not None:
         try:
-            pod_agent_tunnel.setup(app)
+            mgr = pod_agent_tunnel.setup(app)
         except Exception as exc:
             logger.warning("Failed to initialize pod_agent_tunnel: %s", exc)
+        else:
+            if standalone_agent is not None:
+                try:
+                    standalone_agent.setup(app, mgr)
+                except Exception as exc:
+                    logger.warning("Failed to initialize standalone_agent: %s", exc)
     if _on_shutdown not in app.on_shutdown:
         app.on_shutdown.append(_on_shutdown)

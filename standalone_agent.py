@@ -1,0 +1,255 @@
+"""Opt-in standalone remote Comfy Agent & local LLM router support for ComfyUI-Web-Terminal.
+
+When enabled via ``COMFY_REMOTE_AGENT_STANDALONE=1`` (or a ``.standalone_agent``
+marker file next to this module), ComfyUI-Web-Terminal runs the native Agent
+loopback gate + local LLM router + composer selector UI directly on the
+ComfyUI host for trusted private clients (loopback, RFC1918 LAN, Tailscale),
+without needing RunPod-Desktop on the client machine.
+"""
+
+from __future__ import annotations
+
+import gzip
+import logging
+import os
+import re
+import zlib
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from aiohttp import web
+
+try:
+    from .llm_providers.router import LLMRouter
+    from .pod_agent_tunnel import (
+        PodAgentTunnelManager,
+        _FORWARDED_HEADER_KEYS,
+        is_trusted_private_remote,
+    )
+except ImportError:  # pragma: no cover - flat execution fallback
+    from llm_providers.router import LLMRouter  # type: ignore
+    from pod_agent_tunnel import (  # type: ignore
+        PodAgentTunnelManager,
+        _FORWARDED_HEADER_KEYS,
+        is_trusted_private_remote,
+    )
+
+logger = logging.getLogger("ComfyUI-Web-Terminal.standalone_agent")
+
+PLUGIN_DIR = Path(__file__).resolve().parent
+WEB_ASSETS_DIR = PLUGIN_DIR / "web_assets"
+MARKER_FILE = PLUGIN_DIR / ".standalone_agent"
+
+GUEST_AUTH_SCRIPT_TAG = b'<script src="/__rp_bridge/guest_auth.js"></script>'
+MODEL_SELECTOR_SCRIPT_TAG = b'<script src="/__rp_bridge/agent_model_selector.js"></script>'
+_HEAD_OPEN_RE = re.compile(rb"(<head\b[^>]*>)", re.IGNORECASE)
+_BODY_CLOSE_RE = re.compile(rb"</body>", re.IGNORECASE)
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def is_standalone_enabled(
+    *,
+    marker_path: Path = MARKER_FILE,
+    env: Optional[dict[str, str]] = None,
+) -> bool:
+    """Return True only when opt-in standalone remote agent mode is explicitly enabled."""
+    src_env = env if env is not None else os.environ
+    raw = str(src_env.get("COMFY_REMOTE_AGENT_STANDALONE") or "").strip().lower()
+    if raw in _TRUTHY_VALUES:
+        return True
+    try:
+        return marker_path.is_file()
+    except OSError:
+        return False
+
+
+def _is_allowed_standalone_request(request: web.Request) -> bool:
+    has_forwarded = any(h.lower() in _FORWARDED_HEADER_KEYS for h in request.headers)
+    if has_forwarded:
+        return False
+    return is_trusted_private_remote(request.remote)
+
+
+def _inject_standalone_html(html_bytes: bytes) -> bytes:
+    out = html_bytes
+    if GUEST_AUTH_SCRIPT_TAG not in out:
+        if _HEAD_OPEN_RE.search(out):
+            out = _HEAD_OPEN_RE.sub(rb"\1\n" + GUEST_AUTH_SCRIPT_TAG, out, count=1)
+        else:
+            out = GUEST_AUTH_SCRIPT_TAG + b"\n" + out
+
+    if MODEL_SELECTOR_SCRIPT_TAG not in out:
+        if _BODY_CLOSE_RE.search(out):
+            out = _BODY_CLOSE_RE.sub(MODEL_SELECTOR_SCRIPT_TAG + b"\n</body>", out, count=1)
+        else:
+            out = out + b"\n" + MODEL_SELECTOR_SCRIPT_TAG
+    return out
+
+
+def _decode_response_body(raw: bytes, encoding: str) -> bytes:
+    enc = (encoding or "").strip().lower()
+    if not raw:
+        return raw
+    try:
+        if enc == "gzip":
+            return gzip.decompress(raw)
+        if enc == "deflate":
+            try:
+                return zlib.decompress(raw)
+            except zlib.error:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+    except Exception:
+        return raw
+    return raw
+
+
+def create_standalone_html_middleware():
+    """Inject guest_auth.js and agent_model_selector.js into GET / / /index.html for private clients."""
+
+    @web.middleware
+    async def standalone_html_inject_middleware(request: web.Request, handler):
+        response = await handler(request)
+        if request.method != "GET" or request.path not in ("/", "/index.html"):
+            return response
+        if int(getattr(response, "status", 0) or 0) != 200:
+            return response
+        if not _is_allowed_standalone_request(request):
+            return response
+
+        raw_bytes: Optional[bytes] = None
+        if isinstance(response, web.FileResponse):
+            file_path = getattr(response, "_path", None)
+            if file_path is not None:
+                try:
+                    raw_bytes = Path(file_path).read_bytes()
+                except OSError:
+                    return response
+        elif isinstance(response, web.Response):
+            ctype = (getattr(response, "content_type", "") or "").lower()
+            if "html" in ctype and response.body is not None:
+                raw_bytes = _decode_response_body(
+                    bytes(response.body),
+                    response.headers.get("Content-Encoding", ""),
+                )
+
+        if raw_bytes is None:
+            return response
+        if GUEST_AUTH_SCRIPT_TAG in raw_bytes and MODEL_SELECTOR_SCRIPT_TAG in raw_bytes:
+            return response
+
+        patched = _inject_standalone_html(raw_bytes)
+        headers = {
+            k: v
+            for k, v in response.headers.items()
+            if k.lower()
+            not in ("content-length", "content-encoding", "content-type", "etag", "last-modified")
+        }
+        headers["Cache-Control"] = "no-store, must-revalidate"
+        return web.Response(
+            body=patched,
+            status=response.status,
+            headers=headers,
+            content_type="text/html",
+            charset="utf-8",
+        )
+
+    return standalone_html_inject_middleware
+
+
+def _safe_add_route(
+    app: web.Application,
+    method: str,
+    path: str,
+    handler: Callable[..., Any],
+) -> None:
+    existing = {
+        (getattr(r, "method", "*"), r.resource.get_info().get("path") or r.resource.get_info().get("formatter"))
+        for r in app.router.routes()
+        if r.resource is not None
+    }
+    if (method, path) not in existing and ("*", path) not in existing:
+        app.router.add_route(method, path, handler)
+
+
+def setup(
+    app: web.Application,
+    manager: Optional[PodAgentTunnelManager],
+    *,
+    router: Optional[LLMRouter] = None,
+    enabled: Optional[bool] = None,
+) -> Optional[LLMRouter]:
+    """Activate standalone remote agent mode on app when opt-in env or marker file is set."""
+    active = is_standalone_enabled() if enabled is None else bool(enabled)
+    if not active or manager is None:
+        return None
+
+    llm_router = router or LLMRouter()
+    manager.set_allow_private_remote(True)
+    manager.hub.set_local_handler(llm_router.stream_turn)
+
+    initial_sel = llm_router.get_selection()
+    initial_passthrough = initial_sel.get("provider") == "comfy_cloud"
+    manager.apply_passthrough_mode(
+        initial_passthrough,
+        reason="standalone initial mode",
+        restart_if_changed=True,
+    )
+
+    async def handle_providers(request: web.Request) -> web.Response:
+        if not _is_allowed_standalone_request(request):
+            return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+        force = str(request.query.get("refresh") or "").strip().lower() in _TRUTHY_VALUES
+        data = await llm_router.list_providers_async(force=force)
+        return web.json_response(data, headers={"Cache-Control": "no-store"})
+
+    async def handle_select(request: web.Request) -> web.Response:
+        if not _is_allowed_standalone_request(request):
+            return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON body"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "error": "JSON object required"}, status=400)
+        selected = llm_router.set_selection(
+            str(payload.get("provider") or ""),
+            model=str(payload.get("model") or ""),
+            reasoning=str(payload.get("reasoning") or ""),
+        )
+        manager.apply_passthrough_mode(
+            selected["provider"] == "comfy_cloud",
+            reason="standalone backend switch",
+            restart_if_changed=True,
+        )
+        return web.json_response({"ok": True, "selected": selected}, headers={"Cache-Control": "no-store"})
+
+    def _make_asset_handler(filename: str):
+        asset_path = WEB_ASSETS_DIR / filename
+
+        async def _serve_asset(request: web.Request) -> web.Response:
+            if not _is_allowed_standalone_request(request):
+                return web.Response(status=403, text="Forbidden")
+            if not asset_path.is_file():
+                return web.Response(status=404, text="Not found")
+            return web.Response(
+                body=asset_path.read_bytes(),
+                content_type="application/javascript",
+                charset="utf-8",
+                headers={"Cache-Control": "no-store"},
+            )
+
+        return _serve_asset
+
+    _safe_add_route(app, "GET", "/__rp_bridge/llm/providers", handle_providers)
+    _safe_add_route(app, "POST", "/__rp_bridge/llm/select", handle_select)
+    _safe_add_route(app, "GET", "/__rp_bridge/guest_auth.js", _make_asset_handler("guest_auth.js"))
+    _safe_add_route(app, "GET", "/__rp_bridge/agent_model_selector.js", _make_asset_handler("agent_model_selector.js"))
+
+    if not any(getattr(mw, "__name__", "") == "standalone_html_inject_middleware" for mw in app.middlewares):
+        app.middlewares.append(create_standalone_html_middleware())
+
+    logger.info(
+        "Standalone remote agent mode ENABLED (provider=%s, trusted private LAN/Tailscale clients only).",
+        initial_sel.get("provider"),
+    )
+    return llm_router

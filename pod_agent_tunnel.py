@@ -8,6 +8,7 @@ import contextlib
 import functools
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -46,6 +47,19 @@ _FORWARDED_HEADER_KEYS = frozenset(
 )
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _INTERCEPTED_CLOUD_HOSTS = frozenset({"cloud.comfy.org", "api.comfy.org"})
+_TRUSTED_V4_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),     # loopback
+    ipaddress.ip_network("10.0.0.0/8"),      # RFC1918
+    ipaddress.ip_network("172.16.0.0/12"),   # RFC1918
+    ipaddress.ip_network("192.168.0.0/16"),  # RFC1918
+    ipaddress.ip_network("169.254.0.0/16"),  # link-local
+    ipaddress.ip_network("100.64.0.0/10"),   # Tailscale CGNAT
+)
+_TRUSTED_V6_NETS = (
+    ipaddress.ip_network("::1/128"),         # loopback
+    ipaddress.ip_network("fc00::/7"),        # ULA / Tailscale v6
+    ipaddress.ip_network("fe80::/10"),       # link-local
+)
 
 CHAT_SYNC_TABLES = ("agent_threads", "agent_messages", "agent_tool_calls", "agent_asks")
 
@@ -60,6 +74,26 @@ def _host_without_port(host_header: str) -> str:
         end = raw.find("]")
         return raw[: end + 1] if end != -1 else raw
     return raw.split(":", 1)[0]
+
+
+def is_trusted_private_remote(remote: Optional[str]) -> bool:
+    """Return True if remote IP is loopback, RFC1918 LAN, link-local, ULA, or Tailscale CGNAT."""
+    if not remote:
+        return False
+    raw = remote.strip()
+    if not raw:
+        return False
+    if "%" in raw:
+        raw = raw.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in net for net in _TRUSTED_V4_NETS)
+    return any(ip in net for net in _TRUSTED_V6_NETS)
 
 
 def _default_agent_dir() -> Path:
@@ -306,6 +340,12 @@ class TunnelHub:
         self._ws: Optional[web.WebSocketResponse] = None
         self._passthrough: bool = bool(passthrough)
         self._pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = {}
+        self._local_handler: Optional[Callable[[dict[str, Any]], Any]] = None
+        self._local_tasks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
+
+    def set_local_handler(self, handler: Optional[Callable[[dict[str, Any]], Any]]) -> None:
+        with self._lock:
+            self._local_handler = handler
 
     @property
     def passthrough(self) -> bool:
@@ -352,9 +392,36 @@ class TunnelHub:
         with self._lock:
             ws = self._ws
             main_loop = self._main_loop
-            if ws is None or ws.closed or main_loop is None:
+            local_handler = self._local_handler
+            if ws is not None and not ws.closed and main_loop is not None:
+                self._pending[req_id] = (mitm_loop, queue)
+                use_local = False
+            elif local_handler is not None:
+                use_local = True
+            else:
                 raise RuntimeError("RunPod-Desktop LLM tunnel is not connected")
-            self._pending[req_id] = (mitm_loop, queue)
+
+        if use_local:
+            async def _run_local() -> None:
+                try:
+                    async for chunk in local_handler(payload):  # type: ignore[misc]
+                        if chunk:
+                            await queue.put({"type": "llm_sse_chunk", "data": str(chunk)})
+                    await queue.put({"type": "llm_done"})
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await queue.put({"type": "llm_error", "status": 502, "message": str(exc)})
+                finally:
+                    with self._lock:
+                        self._local_tasks.pop(req_id, None)
+
+            task = mitm_loop.create_task(_run_local())
+            with self._lock:
+                self._local_tasks[req_id] = (mitm_loop, task)
+            return req_id, queue
+
+        assert ws is not None and main_loop is not None
 
         async def _send() -> None:
             if ws.closed:
@@ -373,8 +440,14 @@ class TunnelHub:
     def cancel_request(self, req_id: str) -> None:
         with self._lock:
             self._pending.pop(req_id, None)
+            local_entry = self._local_tasks.pop(req_id, None)
             ws = self._ws
             main_loop = self._main_loop
+        if local_entry is not None:
+            t_loop, task = local_entry
+            if not task.done() and not t_loop.is_closed():
+                with contextlib.suppress(Exception):
+                    t_loop.call_soon_threadsafe(task.cancel)
         if ws is not None and not ws.closed and main_loop is not None:
             with contextlib.suppress(Exception):
                 asyncio.run_coroutine_threadsafe(
@@ -1478,6 +1551,7 @@ def create_loopback_gate_middleware(
     local_port: int = 8188,
     hub: Optional[TunnelHub] = None,
     agent_dir: Optional[Path] = None,
+    allow_private_remote_fn: Optional[Callable[[], bool]] = None,
 ):
     """Normalize authenticated proxied requests so comfy_agent/host.py _from_this_machine passes."""
 
@@ -1498,7 +1572,13 @@ def create_loopback_gate_middleware(
         if is_direct_loopback:
             return await handler(request)
 
-        if not provided_key or not hmac.compare_digest(provided_key, agent_key):
+        key_ok = bool(provided_key) and hmac.compare_digest(provided_key, agent_key)
+        private_ok = (
+            bool(allow_private_remote_fn and allow_private_remote_fn())
+            and not has_forwarded
+            and is_trusted_private_remote(request.remote)
+        )
+        if not key_ok and not private_ok:
             return web.json_response({"error": "Forbidden"}, status=403)
 
         clean_headers: CIMultiDict[str] = CIMultiDict()
@@ -1632,6 +1712,30 @@ class PodAgentTunnelManager:
         )
         self._shim_installed = False
         self._started = False
+        self._allow_private_remote = False
+
+    def set_allow_private_remote(self, allowed: bool) -> None:
+        self._allow_private_remote = bool(allowed)
+
+    def apply_passthrough_mode(
+        self,
+        pt: bool,
+        *,
+        reason: str = "passthrough mode toggled",
+        restart_if_changed: bool = True,
+    ) -> bool:
+        prev_pt = self.hub.passthrough
+        enabled = bool(pt)
+        self.hub.set_passthrough(enabled)
+        _save_passthrough_mode(self.agent_dir, enabled)
+        if enabled != prev_pt:
+            self.mitm.drop_cloud_connections()
+            self.mitm.reset_owner_tracking()
+            if restart_if_changed:
+                self.schedule_agent_restart(reason)
+        if not enabled:
+            _clear_non_anthropic_model_prefs(self.agent_dir / "agent.db")
+        return enabled != prev_pt
 
     def schedule_agent_restart(self, reason: str = "") -> bool:
         """Restart local comfy-agent off the event loop so it clears in-memory owner lock."""
@@ -1745,6 +1849,7 @@ class PodAgentTunnelManager:
                 "tunnelConnected": self.hub.is_connected,
                 "passthrough": self.hub.passthrough,
                 "mitmPort": self.mitm.port,
+                "standalone": self._allow_private_remote,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -1773,15 +1878,7 @@ class PodAgentTunnelManager:
                         await ws.send_str(json.dumps({"type": "pong"}))
                     elif frame.get("type") == "set_mode":
                         pt = bool(frame.get("passthrough"))
-                        prev_pt = self.hub.passthrough
-                        self.hub.set_passthrough(pt)
-                        _save_passthrough_mode(self.agent_dir, pt)
-                        if pt != prev_pt:
-                            self.mitm.drop_cloud_connections()
-                            self.mitm.reset_owner_tracking()
-                            self.schedule_agent_restart("passthrough mode toggled")
-                        if not pt:
-                            _clear_non_anthropic_model_prefs(self.agent_dir / "agent.db")
+                        self.apply_passthrough_mode(pt, reason="passthrough mode toggled", restart_if_changed=True)
                     else:
                         self.hub.dispatch_ws_frame(frame)
                 elif msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED, WSMsgType.ERROR):
@@ -1828,6 +1925,7 @@ class PodAgentTunnelManager:
             local_port=self.local_port,
             hub=self.hub,
             agent_dir=self.agent_dir,
+            allow_private_remote_fn=lambda: self._allow_private_remote,
         )
         if not any(getattr(mw, "__name__", "") == "agent_loopback_gate_middleware" for mw in app.middlewares):
             app.middlewares.insert(0, gate_mw)

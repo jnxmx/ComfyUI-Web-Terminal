@@ -2,3 +2,5 @@ __pycache__/
 *.py[cod]
 *$py.class
 .DS_Store
+standalone_agent_config.json
+.standalone_agent

@@ -1,0 +1,141 @@
+"""Claude Code (`claude`) CLI subscription backend (zero API credits; ANTHROPIC_API_KEY scrubbed)."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import shutil
+import tempfile
+from pathlib import Path
+from typing import Any, AsyncIterator, Optional
+
+from .anthropic_sse import (
+    AnthropicStreamEmitter,
+    build_clean_subprocess_env,
+    build_cli_prompt,
+    parse_cli_tool_calls,
+    stage_turn_images,
+)
+
+DEFAULT_CLAUDE_MODELS: list[dict[str, str]] = [
+    {"id": "sonnet", "label": "Claude Sonnet (Subscription)"},
+    {"id": "opus", "label": "Claude Opus (Subscription)"},
+    {"id": "haiku", "label": "Claude Haiku (Subscription)"},
+]
+
+
+def resolve_claude_bin() -> Optional[str]:
+    found = shutil.which("claude")
+    if found:
+        return found
+    candidates = [
+        Path.home() / ".claude" / "local" / "claude",
+        Path.home() / ".local" / "bin" / "claude",
+        Path("/opt/homebrew/bin/claude"),
+        Path("/usr/local/bin/claude"),
+        Path.home() / ".npm-global" / "bin" / "claude",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def probe_claude_readiness() -> dict[str, Any]:
+    exe = resolve_claude_bin()
+    return {
+        "id": "claude",
+        "label": "Claude Code (Sub)",
+        "ready": exe is not None,
+        "reason": "Ready (Claude OAuth)" if exe else "`claude` CLI not found",
+        "models": list(DEFAULT_CLAUDE_MODELS),
+    }
+
+
+async def stream_claude_turn(
+    body: dict[str, Any],
+    *,
+    model: str,
+    reasoning: str = "",
+) -> AsyncIterator[str]:
+    exe = resolve_claude_bin()
+    if not exe:
+        raise RuntimeError("`claude` CLI not found.")
+    selected_model = model or DEFAULT_CLAUDE_MODELS[0]["id"]
+    emitter = AnthropicStreamEmitter(model=selected_model)
+    for ev in emitter.start_message():
+        yield ev
+
+    with tempfile.TemporaryDirectory(prefix="rp-claude-") as tmp:
+        tmp_dir = Path(tmp)
+        staged = stage_turn_images(body, tmp_dir)
+        prompt = build_cli_prompt(
+            body,
+            staged_images=staged,
+            can_read_staged_files=False,
+            max_chars=120_000,
+        )
+        args = [
+            exe,
+            "-p",
+            prompt,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--tools",
+            "",
+            "--model",
+            selected_model,
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            cwd=str(tmp_dir),
+            env=build_clean_subprocess_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        text_chunks: list[str] = []
+        assert proc.stdout is not None
+        try:
+            while True:
+                raw_line = await proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                etype = ev.get("type")
+                if etype == "assistant" and isinstance(ev.get("message"), dict):
+                    for blk in ev["message"].get("content") or []:
+                        if isinstance(blk, dict) and blk.get("type") == "text":
+                            text_chunks.append(str(blk.get("text") or ""))
+                elif etype == "result" and isinstance(ev.get("result"), str) and not text_chunks:
+                    text_chunks.append(ev["result"])
+            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+            await proc.wait()
+        except asyncio.CancelledError:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+            raise
+
+    full_text = "".join(text_chunks).strip()
+    if proc.returncode != 0 and not full_text:
+        err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"claude exited with {proc.returncode}: {err_text[:300]}")
+
+    for block in parse_cli_tool_calls(full_text):
+        if block["type"] == "tool_use":
+            for ev in emitter.emit_tool_use_complete(block["name"], block["input"], tool_id=block["id"]):
+                yield ev
+        else:
+            for ev in emitter.emit_text_delta(block["text"]):
+                yield ev
+
+    for ev in emitter.finish():
+        yield ev
