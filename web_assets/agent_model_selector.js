@@ -263,6 +263,19 @@
   }
 
   function selectAll(providerId, modelId, reasoningId, keepMenuOpen) {
+    var prevProviderId = (providersState.selected && providersState.selected.provider) || "";
+    var hadGuestInstalled = !!window.__rpGuestAuthInstalled;
+    var hasRealCloudKey = false;
+    try {
+      var storedKey = window.localStorage.getItem("comfy_api_key");
+      hasRealCloudKey = Boolean(
+        storedKey &&
+        storedKey !== "null" &&
+        storedKey !== "undefined" &&
+        storedKey !== "rp_guest_offline_key"
+      );
+    } catch (_e) {}
+
     if (providerId === "comfy_cloud") {
       window.__rpGuestDisabled = true;
       try {
@@ -273,6 +286,12 @@
     } else {
       ensureGuestAuthScript();
     }
+    var needsReload =
+      Boolean(prevProviderId && ((prevProviderId === "comfy_cloud") !== (providerId === "comfy_cloud"))) &&
+      (
+        (providerId !== "comfy_cloud" && !hasRealCloudKey && !hadGuestInstalled) ||
+        (providerId === "comfy_cloud" && hadGuestInstalled)
+      );
     var payload = {
       provider: providerId,
       model: modelId || "",
@@ -291,6 +310,9 @@
           providersState.selected = data.selected;
           if (!keepMenuOpen) menuOpen = false;
           renderInlineButton();
+          if (needsReload) {
+            window.location.reload();
+          }
         }
       })
       .catch(function () {});

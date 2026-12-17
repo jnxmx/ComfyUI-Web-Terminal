@@ -177,7 +177,8 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
 
             hub.set_local_handler(_local_stream)
             mitm = tunnel_mod.CloudMITMProxy(hub, tmp_path / "certs", agent_dir=tmp_path / "agent")
-            port = mitm.start()
+            with mock.patch.object(tunnel_mod, "_ensure_windows_ca_trusted", return_value=True):
+                port = mitm.start()
             try:
                 ssl_ctx = ssl.create_default_context(cafile=str(mitm.ca_pem))
                 proxy_url = f"http://127.0.0.1:{port}"

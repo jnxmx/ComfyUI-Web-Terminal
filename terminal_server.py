@@ -446,6 +446,11 @@ atexit.register(manager.shutdown_all)
 
 
 async def ws_terminal_handler(request: web.Request) -> web.WebSocketResponse:
+    if not _HAS_PTY:
+        return web.json_response(
+            {"ok": False, "error": "Interactive PTY terminal is not supported on Windows."},
+            status=501,
+        )
     ws = web.WebSocketResponse(heartbeat=25.0, max_msg_size=4 * 1024 * 1024)
     await ws.prepare(request)
 

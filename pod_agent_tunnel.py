@@ -238,7 +238,7 @@ def generate_ephemeral_certs(cert_dir: Path) -> tuple[Path, Path, Path]:
             str(ca_key),
             "-sha256",
             "-days",
-            "30",
+            "365",
             "-subj",
             "/CN=RunPod-Desktop Agent CA",
             "-config",
@@ -289,7 +289,7 @@ def generate_ephemeral_certs(cert_dir: Path) -> tuple[Path, Path, Path]:
             "-out",
             str(leaf_pem),
             "-days",
-            "30",
+            "365",
             "-sha256",
             "-extfile",
             str(ext_cfg),
@@ -304,6 +304,65 @@ def generate_ephemeral_certs(cert_dir: Path) -> tuple[Path, Path, Path]:
         os.chmod(ca_key, 0o600)
         os.chmod(leaf_key, 0o600)
     return ca_pem, leaf_pem, leaf_key
+
+
+def _pem_sha1_thumbprint(ca_pem: Path) -> str:
+    """Return uppercase SHA-1 thumbprint of a PEM certificate for Windows cert store checks."""
+    der = ssl.PEM_cert_to_DER_cert(ca_pem.read_text(encoding="utf-8"))
+    return hashlib.sha1(der).hexdigest().upper()
+
+
+def _ensure_windows_ca_trusted(ca_pem: Path) -> bool:
+    """Ensure the persistent MITM CA is trusted in Windows LocalMachine or CurrentUser Root."""
+    if os.name != "nt" or not ca_pem.is_file():
+        return True
+    try:
+        thumb = _pem_sha1_thumbprint(ca_pem)
+    except Exception as exc:
+        logger.warning("Failed to compute MITM CA thumbprint (%s): %s", ca_pem, exc)
+        return False
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    check_cmd = (
+        f"if ((Test-Path 'Cert:\\LocalMachine\\Root\\{thumb}') -or "
+        f"(Test-Path 'Cert:\\CurrentUser\\Root\\{thumb}')) {{ exit 0 }} else {{ exit 1 }}"
+    )
+    try:
+        probe = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", check_cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            creationflags=creation_flags,
+        )
+        if probe.returncode == 0:
+            return True
+    except Exception:
+        pass
+
+    try:
+        res = subprocess.run(
+            ["certutil", "-f", "-addstore", "Root", str(ca_pem)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=creation_flags,
+        )
+        if res.returncode == 0:
+            logger.info("Installed MITM CA (%s) into Windows LocalMachine\\Root store.", thumb)
+            return True
+        err_msg = (res.stderr or res.stdout or "").strip()
+    except Exception as exc:
+        err_msg = str(exc)
+
+    logger.warning(
+        "MITM CA (%s) is not trusted in Windows Root store (%s). "
+        "Run as Administrator: certutil -f -addstore Root \"%s\"",
+        thumb,
+        err_msg[:200],
+        ca_pem,
+    )
+    return False
 
 
 def _build_ca_bundle(ca_pem: Path, cert_dir: Path) -> Path:
@@ -671,6 +730,8 @@ class CloudMITMProxy:
         if self._thread is not None and self._thread.is_alive():
             self._ready.wait(timeout=10.0)
             return self.port
+        if os.name == "nt":
+            _ensure_windows_ca_trusted(self.ca_pem)
         self._ready.clear()
         self._start_error = None
         self._thread = threading.Thread(target=self._run_loop, name="rp-cloud-mitm", daemon=True)
@@ -1805,7 +1866,12 @@ class PodAgentTunnelManager:
         local_port: int = 8188,
     ) -> None:
         self.agent_dir = agent_dir or _default_agent_dir()
-        self.cert_dir = cert_dir or Path(tempfile.gettempdir()) / f"rp_agent_certs_{os.getpid()}"
+        if cert_dir is not None:
+            self.cert_dir = cert_dir
+        elif os.name == "nt":
+            self.cert_dir = self.agent_dir / "mitm_ca"
+        else:
+            self.cert_dir = Path(tempfile.gettempdir()) / f"rp_agent_certs_{os.getpid()}"
         self.local_port = local_port
         self.agent_key = ensure_agent_key(self.agent_dir)
         self.hub = TunnelHub(passthrough=_load_passthrough_mode(self.agent_dir))
