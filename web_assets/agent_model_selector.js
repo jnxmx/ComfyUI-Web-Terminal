@@ -72,6 +72,8 @@
       ".rp-pop-tier.active { background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.22); color: #ffffff; }" +
       ".rp-pop-action { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; padding: 5px 8px; border: none; border-radius: 7px; background: transparent; color: #a1a1aa; font-size: 11px; cursor: pointer; font-family: inherit; }" +
       ".rp-pop-action:hover { background: rgba(255,255,255,0.07); color: #f4f4f5; }" +
+      "#rp-switch-local-recovery { margin-top: 8px; padding: 5px 10px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.18); background: rgba(255,255,255,0.09); color: #f4f4f5; font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }" +
+      "#rp-switch-local-recovery:hover { background: rgba(255,255,255,0.16); }" +
       "html.rp-local-backend-active [data-rp-native-model=\"1\"] { display: none !important; }";
     document.head.appendChild(st);
   }
@@ -709,8 +711,63 @@
   function isOwnUiNode(node) {
     if (!node || node.nodeType !== 1) return false;
     var el = node;
-    if (el.id === BTN_ID || el.id === POP_ID || el.id === STYLE_ID || el.id === LEGACY_BAR_ID) return true;
+    if (
+      el.id === BTN_ID ||
+      el.id === POP_ID ||
+      el.id === STYLE_ID ||
+      el.id === LEGACY_BAR_ID ||
+      el.id === "rp-switch-local-recovery"
+    ) {
+      return true;
+    }
     return !!(el.closest && (el.closest("#" + BTN_ID) || el.closest("#" + POP_ID)));
+  }
+
+  function attachConsentErrorRecovery() {
+    if (document.getElementById("rp-switch-local-recovery")) return;
+    var candidates = document.querySelectorAll('[role="alert"], [role="status"], [data-sonner-toast], .p-toast-message');
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      var txt = (el && el.textContent) || "";
+      if (txt.indexOf("Could not load your Agent preference") === -1) continue;
+      ensureStyles();
+      var btn = document.createElement("button");
+      btn.id = "rp-switch-local-recovery";
+      btn.type = "button";
+      btn.textContent = "Use desktop backend";
+      btn.addEventListener("click", function () {
+        btn.disabled = true;
+        btn.textContent = "Switching...";
+        fetch("/__rp_bridge/llm/providers?refresh=1", { cache: "no-store" })
+          .then(function (res) {
+            return res.ok ? res.json() : null;
+          })
+          .then(function (data) {
+            var list = (data && Array.isArray(data.providers)) ? data.providers : providersState.providers;
+            var localProv = null;
+            for (var p = 0; p < list.length; p++) {
+              if (list[p].id !== "comfy_cloud" && isProviderReady(list[p])) {
+                localProv = list[p];
+                break;
+              }
+            }
+            if (!localProv) {
+              btn.disabled = false;
+              btn.textContent = "No desktop backend ready";
+              return;
+            }
+            var groups = groupProviderModels(localProv);
+            var firstModel = groups.length ? groups[0].defaultRawId : "";
+            return selectAll(localProv.id, firstModel, "", false);
+          })
+          .catch(function () {
+            btn.disabled = false;
+            btn.textContent = "Use desktop backend";
+          });
+      });
+      el.appendChild(btn);
+      break;
+    }
   }
 
   function isButtonDetachedOrMissing() {
@@ -762,6 +819,7 @@
         }
         if (relevant) {
           syncNativeModelVisibility(null);
+          attachConsentErrorRecovery();
           if (isButtonDetachedOrMissing()) {
             scheduleMount();
           }

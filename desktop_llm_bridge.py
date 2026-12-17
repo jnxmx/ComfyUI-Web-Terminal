@@ -160,12 +160,25 @@ def _to_ws_url(http_origin: str) -> str:
 class RemoteTargetBridge:
     """Maintains a single persistent WS bridge to one remote ComfyUI host."""
 
-    def __init__(self, origin: str, router: Any) -> None:
+    def __init__(
+        self,
+        origin: str,
+        router: Any,
+        *,
+        on_mode_change: Optional[Callable[[bool, str], Any]] = None,
+    ) -> None:
         self.origin = origin.rstrip("/")
         self.router = router
+        self._on_mode_change = on_mode_change
         self._send_lock = asyncio.Lock()
         self._active_requests: dict[str, asyncio.Task[None]] = {}
         self._active_ws: Optional[aiohttp.ClientWebSocketResponse] = None
+
+    async def sync_mode(self, passthrough: bool) -> None:
+        ws = self._active_ws
+        if ws is not None and not ws.closed:
+            with contextlib.suppress(Exception):
+                await self._send_frame(ws, {"type": "set_mode", "passthrough": bool(passthrough)})
 
     async def _send_frame(self, ws: aiohttp.ClientWebSocketResponse, frame: dict[str, Any]) -> None:
         async with self._send_lock:
@@ -237,10 +250,15 @@ class RemoteTargetBridge:
                 model=str(frame.get("model") or ""),
                 reasoning=str(frame.get("reasoning") or ""),
             )
+            pt = sel.get("provider") == "comfy_cloud"
             await self._send_frame(
                 ws,
-                {"type": "set_mode", "passthrough": sel.get("provider") == "comfy_cloud"},
+                {"type": "set_mode", "passthrough": pt},
             )
+            if self._on_mode_change is not None:
+                res = self._on_mode_change(pt, self.origin)
+                if asyncio.iscoroutine(res):
+                    await res
             data: dict[str, Any] = {"ok": True, "selected": sel}
         except Exception as exc:
             logger.warning("[%s] select_request failed: %s", self.origin, exc)
@@ -393,10 +411,16 @@ class BridgeSupervisor:
         self.installations_path = installations_path
         self.poll_interval = max(1.0, float(poll_interval))
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._bridges: dict[str, RemoteTargetBridge] = {}
         self._stop_event = asyncio.Event()
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    async def _broadcast_mode(self, passthrough: bool, source_origin: str) -> None:
+        for origin, bridge in list(self._bridges.items()):
+            if origin != source_origin:
+                await bridge.sync_mode(passthrough)
 
     def _desired_targets(self) -> list[str]:
         seen: set[str] = set()
@@ -413,6 +437,7 @@ class BridgeSupervisor:
     async def _cancel_all_bridges(self) -> None:
         tasks = list(self._tasks.values())
         self._tasks.clear()
+        self._bridges.clear()
         for task in tasks:
             task.cancel()
         for task in tasks:
@@ -423,6 +448,7 @@ class BridgeSupervisor:
         desired_set = set(desired)
         for origin in list(self._tasks.keys()):
             if origin not in desired_set:
+                self._bridges.pop(origin, None)
                 task = self._tasks.pop(origin)
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -430,7 +456,12 @@ class BridgeSupervisor:
         for origin in desired:
             existing = self._tasks.get(origin)
             if existing is None or existing.done():
-                bridge = RemoteTargetBridge(origin, self.router)
+                bridge = RemoteTargetBridge(
+                    origin,
+                    self.router,
+                    on_mode_change=self._broadcast_mode,
+                )
+                self._bridges[origin] = bridge
                 self._tasks[origin] = asyncio.create_task(bridge.run(), name=f"bridge-{origin}")
 
     async def _prewarm_providers(self) -> None:
