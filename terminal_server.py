@@ -2,20 +2,33 @@ import asyncio
 import atexit
 import codecs
 from collections import deque
-import fcntl
 import json
 import logging
 import os
-import pty
 import re
 import signal
 import struct
 import subprocess
 import sys
-import termios
+import tempfile
 import time
 from typing import Dict, Optional, Set
 from aiohttp import web, WSMsgType
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+try:
+    import pty
+except ImportError:
+    pty = None  # type: ignore[assignment]
+try:
+    import termios
+except ImportError:
+    termios = None  # type: ignore[assignment]
+
+_HAS_PTY = fcntl is not None and pty is not None and termios is not None
 
 logger = logging.getLogger("ComfyUI-Web-Terminal")
 
@@ -31,7 +44,7 @@ MAX_SCROLLBACK_BYTES = 256 * 1024
 MAX_EXEC_OUTPUT_BYTES = 256 * 1024
 EXEC_UNSET_ENV_VARS = ("API_KEY_COMFY_ORG", "RUNPOD_API_KEY")
 SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
-RCFILE_PATH = "/tmp/comfy_web_terminal.bashrc"
+RCFILE_PATH = os.path.join(tempfile.gettempdir(), "comfy_web_terminal.bashrc")
 
 
 def _detect_venv() -> Optional[str]:
@@ -170,6 +183,9 @@ class PtySession:
         self.exited = False
         self.exit_code = None
 
+        if not _HAS_PTY:
+            raise RuntimeError("Interactive PTY terminal is not supported on this platform.")
+
         master_fd, slave_fd = pty.openpty()
         try:
             self._set_winsize_fd(slave_fd, self.rows, self.cols)
@@ -207,6 +223,8 @@ class PtySession:
         logger.info("Started PTY session '%s' (pid=%s, cwd=%s)", self.session_id, self.proc.pid, self.cwd)
 
     def _set_winsize_fd(self, fd: int, rows: int, cols: int) -> None:
+        if not _HAS_PTY:
+            return
         try:
             winsize = struct.pack("HHHH", rows, cols, 0, 0)
             fcntl.ioctl(fd, termios.TIOCSWINSZ, winsize)
@@ -221,10 +239,12 @@ class PtySession:
         if self.master_fd is not None:
             self._set_winsize_fd(self.master_fd, rows, cols)
             if self.proc and self.proc.poll() is None:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGWINCH)
-                except OSError:
-                    pass
+                sig_winch = getattr(signal, "SIGWINCH", None)
+                if sig_winch is not None and hasattr(os, "killpg"):
+                    try:
+                        os.killpg(self.proc.pid, sig_winch)
+                    except OSError:
+                        pass
 
     def write(self, data: str) -> None:
         if self.master_fd is None or not self.alive:
@@ -343,18 +363,27 @@ class PtySession:
             self.master_fd = None
         if self.proc is not None:
             if self.proc.poll() is None:
-                try:
-                    os.killpg(self.proc.pid, signal.SIGHUP)
-                except OSError:
-                    pass
+                sig_hup = getattr(signal, "SIGHUP", None)
+                if sig_hup is not None and hasattr(os, "killpg"):
+                    try:
+                        os.killpg(self.proc.pid, sig_hup)
+                    except OSError:
+                        pass
                 try:
                     self.proc.terminate()
                     self.proc.wait(timeout=1.0)
                 except Exception:
-                    try:
-                        os.killpg(self.proc.pid, signal.SIGKILL)
-                    except OSError:
-                        pass
+                    sig_kill = getattr(signal, "SIGKILL", None)
+                    if sig_kill is not None and hasattr(os, "killpg"):
+                        try:
+                            os.killpg(self.proc.pid, sig_kill)
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            self.proc.kill()
+                        except Exception:
+                            pass
             self.proc = None
 
 
@@ -774,18 +803,30 @@ async def api_terminal_exec(request: web.Request) -> web.Response:
     except (TypeError, ValueError):
         timeout_s = 600.0
 
-    shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
     try:
-        proc = await asyncio.create_subprocess_exec(
-            shell,
-            "-c",
-            command,
-            cwd=cwd,
-            env=_build_exec_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        if os.name == "nt":
+            proc = await asyncio.create_subprocess_exec(
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                command,
+                cwd=cwd,
+                env=_build_exec_env(),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        else:
+            shell = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+            proc = await asyncio.create_subprocess_exec(
+                shell,
+                "-c",
+                command,
+                cwd=cwd,
+                env=_build_exec_env(),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
     except Exception as exc:
         return web.json_response(
             {"ok": False, "exitCode": 1, "cwd": cwd, "stdout": "", "stderr": "", "error": str(exc)},
@@ -807,9 +848,16 @@ async def api_terminal_exec(request: web.Request) -> web.Response:
             headers={"Cache-Control": "no-store"},
         )
     except asyncio.TimeoutError:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except Exception:
+        sig_kill = getattr(signal, "SIGKILL", None)
+        if sig_kill is not None and hasattr(os, "killpg"):
+            try:
+                os.killpg(proc.pid, sig_kill)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        else:
             try:
                 proc.kill()
             except Exception:

@@ -317,6 +317,12 @@ def _build_ca_bundle(ca_pem: Path, cert_dir: Path) -> Path:
         "/etc/ssl/cert.pem",
         ssl.get_default_verify_paths().cafile or "",
     ]
+    try:
+        import certifi  # type: ignore
+
+        candidates.append(certifi.where())
+    except Exception:
+        pass
     for cand in candidates:
         if not cand or cand in seen:
             continue
@@ -1688,6 +1694,28 @@ def _reset_stopped_agent_host(agent_host: Any) -> bool:
     return True
 
 
+def _detect_local_port(default: int = 8188) -> int:
+    """Detect the active ComfyUI PromptServer or CLI port, falling back to default."""
+    try:
+        import server  # type: ignore
+
+        srv = getattr(server.PromptServer, "instance", None)
+        port = getattr(srv, "port", None)
+        if isinstance(port, int) and 1 <= port <= 65535:
+            return port
+    except Exception:
+        pass
+    try:
+        from comfy.cli_args import args as comfy_args  # type: ignore
+
+        port = getattr(comfy_args, "port", None)
+        if isinstance(port, int) and 1 <= port <= 65535:
+            return port
+    except Exception:
+        pass
+    return default
+
+
 class PodAgentTunnelManager:
     """Owns the pod MITM proxy, _shim env wrapper, and /__rp_llm_tunnel + /__rp_agent_chat_sync routes."""
 
@@ -1699,7 +1727,7 @@ class PodAgentTunnelManager:
         local_port: int = 8188,
     ) -> None:
         self.agent_dir = agent_dir or _default_agent_dir()
-        self.cert_dir = cert_dir or Path("/tmp") / f"rp_agent_certs_{os.getpid()}"
+        self.cert_dir = cert_dir or Path(tempfile.gettempdir()) / f"rp_agent_certs_{os.getpid()}"
         self.local_port = local_port
         self.agent_key = ensure_agent_key(self.agent_dir)
         self.hub = TunnelHub(passthrough=_load_passthrough_mode(self.agent_dir))
@@ -1919,6 +1947,7 @@ class PodAgentTunnelManager:
         return web.json_response({"ok": True, "inserted": inserted}, headers={"Cache-Control": "no-store"})
 
     def register_on_app(self, app: web.Application) -> None:
+        self.local_port = _detect_local_port(self.local_port)
         self.ensure_started()
         gate_mw = create_loopback_gate_middleware(
             self.agent_key,
