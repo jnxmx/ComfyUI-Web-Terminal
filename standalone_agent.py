@@ -53,7 +53,7 @@ _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 
 def is_standalone_enabled(
     *,
-    marker_path: Path = MARKER_FILE,
+    marker_path: Optional[Path] = None,
     env: Optional[dict[str, str]] = None,
 ) -> bool:
     """Return True only when opt-in standalone remote agent mode is explicitly enabled."""
@@ -61,8 +61,9 @@ def is_standalone_enabled(
     raw = str(src_env.get("COMFY_REMOTE_AGENT_STANDALONE") or "").strip().lower()
     if raw in _TRUTHY_VALUES:
         return True
+    target_marker = marker_path if marker_path is not None else MARKER_FILE
     try:
-        return marker_path.is_file()
+        return target_marker.is_file()
     except OSError:
         return False
 
