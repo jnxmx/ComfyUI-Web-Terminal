@@ -34,20 +34,145 @@
     "/api/global-settings/Comfy.AgentPanel.ConsentAccepted": true
   };
 
-  var GUEST_WORKSPACE = {
-    id: "w-cloud-agent",
-    name: "Cloud Agent Workspace",
-    role: "owner",
-    type: "personal",
-    created_at: "2026-01-01T00:00:00.000Z",
-    joined_at: "2026-01-01T00:00:00.000Z"
+  var DEFAULT_WORKSPACE_ID = "w-cloud-agent";
+  var DEFAULT_USER_ID = "guest-local-user";
+  var DEFAULT_USER_EMAIL = "agent@local.pod";
+  var DEFAULT_USER_NAME = "Cloud Agent";
+
+  var desktopIdentity = {
+    userId: "",
+    email: "",
+    name: "",
+    workspaceId: ""
   };
+
+  function applyDesktopAuthState(state) {
+    if (!state || state.status !== "signed_in") {
+      desktopIdentity.userId = "";
+      desktopIdentity.email = "";
+      desktopIdentity.name = "";
+      desktopIdentity.workspaceId = "";
+      return;
+    }
+    desktopIdentity.userId = String(state.userId || "");
+    desktopIdentity.email = String(state.email || "");
+    desktopIdentity.name = String(state.name || "");
+    desktopIdentity.workspaceId = String(state.workspaceId || "");
+  }
+
+  function initDesktopAuthBridge() {
+    try {
+      var auth = window.__comfyDesktop2 && window.__comfyDesktop2.Auth;
+      if (!auth) return;
+      if (typeof auth.onChanged === "function") {
+        auth.onChanged(applyDesktopAuthState);
+      }
+      if (typeof auth.getState === "function") {
+        Promise.resolve(auth.getState()).then(applyDesktopAuthState, function () {});
+      }
+    } catch (_e) {}
+  }
+
+  function decodeJwtPayload(token) {
+    try {
+      var parts = String(token || "").split(".");
+      if (parts.length < 2 || !parts[1]) return null;
+      var b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
+      while (b64.length % 4 !== 0) b64 += "=";
+      var bin = atob(b64);
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      var jsonStr = typeof TextDecoder !== "undefined"
+        ? new TextDecoder().decode(bytes)
+        : decodeURIComponent(escape(bin));
+      var parsed = JSON.parse(jsonStr);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function readHeaderValue(headers, targetLower) {
+    if (!headers) return "";
+    try {
+      if (typeof headers.get === "function") {
+        return String(headers.get(targetLower) || "");
+      }
+      if (Array.isArray(headers)) {
+        for (var i = 0; i < headers.length; i++) {
+          var pair = headers[i];
+          if (pair && String(pair[0] || "").toLowerCase() === targetLower) {
+            return String(pair[1] || "");
+          }
+        }
+        return "";
+      }
+      var keys = Object.keys(headers);
+      for (var k = 0; k < keys.length; k++) {
+        if (String(keys[k]).toLowerCase() === targetLower) {
+          return String(headers[keys[k]] || "");
+        }
+      }
+    } catch (_e) {}
+    return "";
+  }
+
+  function extractIdentityFromHeaders(headers) {
+    var out = { userId: "", email: "", name: "", workspaceId: "" };
+    if (!headers) return out;
+    var wsHdr = readHeaderValue(headers, "x-workspace-id").trim();
+    if (wsHdr) out.workspaceId = wsHdr;
+
+    var authHdr = readHeaderValue(headers, "authorization").trim();
+    if (authHdr.toLowerCase().indexOf("bearer ") === 0) {
+      var token = authHdr.slice(7).trim();
+      var claims = decodeJwtPayload(token);
+      if (claims) {
+        var cWs = claims.workspace_id || claims.workspaceId || "";
+        var cUid = claims.sub || claims.user_id || claims.id || "";
+        if (cWs && !out.workspaceId) out.workspaceId = String(cWs);
+        if (cUid) out.userId = String(cUid);
+        if (claims.email) out.email = String(claims.email);
+        if (claims.name) out.name = String(claims.name);
+      }
+    }
+    return out;
+  }
+
+  function resolveIdentity(reqIdentity) {
+    var req = reqIdentity || {};
+    var workspaceId = req.workspaceId || desktopIdentity.workspaceId || DEFAULT_WORKSPACE_ID;
+    var userId = req.userId || desktopIdentity.userId || DEFAULT_USER_ID;
+    var email = req.email || desktopIdentity.email || DEFAULT_USER_EMAIL;
+    var name = req.name || desktopIdentity.name || DEFAULT_USER_NAME;
+    return {
+      workspaceId: workspaceId,
+      userId: userId,
+      email: email,
+      name: name
+    };
+  }
+
+  function makeWorkspaceObject(workspaceId) {
+    return {
+      id: workspaceId,
+      name: workspaceId === DEFAULT_WORKSPACE_ID ? "Cloud Agent Workspace" : "Personal Workspace",
+      role: "owner",
+      type: "personal",
+      created_at: "2026-01-01T00:00:00.000Z",
+      joined_at: "2026-01-01T00:00:00.000Z"
+    };
+  }
 
   var CONSENT_SETTING = {
     key: "Comfy.AgentPanel.ConsentAccepted",
     value: true,
     updated_at: "2026-01-01T00:00:00.000Z"
   };
+
+  initDesktopAuthBridge();
 
   function isEmptyStoredKey(val) {
     return !val || val === "null" || val === "undefined";
@@ -80,7 +205,7 @@
     }
   }
 
-  function buildCloudStub(rawUrl) {
+  function buildCloudStub(rawUrl, reqIdentity) {
     var u = parseTargetUrl(rawUrl);
     if (!u) return null;
     var host = (u.hostname || "").toLowerCase();
@@ -94,12 +219,15 @@
       return null;
     }
 
+    var ident = resolveIdentity(reqIdentity);
+    var wsObj = makeWorkspaceObject(ident.workspaceId);
+
     if (path === "/customers") {
       return {
-        id: "guest-local-user",
-        customer_id: "guest-local-user",
-        uid: "guest-local-user",
-        email: "agent@local.pod",
+        id: ident.userId,
+        customer_id: ident.userId,
+        uid: ident.userId,
+        email: ident.email,
         api_key: GUEST_KEY,
         balance: 99999900
       };
@@ -141,12 +269,14 @@
       };
     }
     if (path === "/api/workspaces/current" || path === "/workspaces/current") {
-      return GUEST_WORKSPACE;
+      return wsObj;
     }
     if (path === "/api/workspaces" || path === "/workspaces") {
       return {
-        workspaces: [GUEST_WORKSPACE],
-        default_workspace_id: GUEST_WORKSPACE.id
+        workspaces: [wsObj],
+        default_workspace_id: wsObj.id,
+        can_create_workspace: true,
+        max_owned_workspaces: 5
       };
     }
     if (path === "/api/global-settings/Comfy.Agent.Consent") {
@@ -162,21 +292,21 @@
     }
     if (path === "/api/user" || isCloudHost) {
       return {
-        id: "guest-local-user",
-        user_id: "guest-local-user",
-        uid: "guest-local-user",
-        email: "agent@local.pod",
-        name: "Cloud Agent",
-        workspace_id: "w-cloud-agent",
+        id: ident.userId,
+        user_id: ident.userId,
+        uid: ident.userId,
+        email: ident.email,
+        name: ident.name,
+        workspace_id: ident.workspaceId,
         ok: true
       };
     }
     return null;
   }
 
-  function matchGuestStub(rawUrl) {
+  function matchGuestStub(rawUrl, reqIdentity) {
     if (!isGuestActive()) return null;
-    return buildCloudStub(rawUrl);
+    return buildCloudStub(rawUrl, reqIdentity);
   }
 
   function makeJsonResponse(stub) {
@@ -200,11 +330,13 @@
         : (typeof URL !== "undefined" && input instanceof URL)
           ? input.href
           : (input && input.url) || "";
-      var stub = matchGuestStub(url);
+      var reqHeaders = (init && init.headers) || (input && typeof input === "object" && input.headers) || null;
+      var reqIdentity = extractIdentityFromHeaders(reqHeaders);
+      var stub = matchGuestStub(url, reqIdentity);
       if (stub !== null) {
         return Promise.resolve(makeJsonResponse(stub));
       }
-      var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(url);
+      var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(url, reqIdentity);
       if (fallbackStub !== null) {
         return origFetch(input, init).then(
           function (resp) {
@@ -248,7 +380,8 @@
     };
 
     XHR.prototype.send = function () {
-      var stub = matchGuestStub(this.__rpUrl);
+      var reqIdentity = extractIdentityFromHeaders(this.__rpHeaders);
+      var stub = matchGuestStub(this.__rpUrl, reqIdentity);
       if (stub === null) {
         return origSend.apply(this, arguments);
       }
