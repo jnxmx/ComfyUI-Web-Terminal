@@ -32,7 +32,7 @@ from multidict import CIMultiDict, CIMultiDictProxy
 
 logger = logging.getLogger("ComfyUI-Web-Terminal.pod_agent_tunnel")
 
-TUNNEL_VERSION = "2"
+TUNNEL_VERSION = "4"
 AGENT_KEY_HEADER = "X-RP-Agent-Key"
 DEFAULT_AGENT_DIR = Path("/workspace/ComfyUI/user/__agent")
 KEY_FILENAME = ".rp_agent_key"
@@ -473,7 +473,6 @@ class CloudMITMProxy:
         user_profile: Optional[dict[str, Any]] = None,
         upstream_user_fetcher: Optional[Callable[[str, dict[str, str]], Optional[dict[str, Any]]]] = None,
         agent_dir: Optional[Path] = None,
-        on_owner_conflict: Optional[Callable[[str], Any]] = None,
     ) -> None:
         self.hub = hub
         self.cert_dir = cert_dir
@@ -487,7 +486,6 @@ class CloudMITMProxy:
         }
         self._upstream_user_fetcher = upstream_user_fetcher
         self._agent_dir = agent_dir
-        self._on_owner_conflict = on_owner_conflict
         self.ca_pem, self.leaf_pem, self.leaf_key = generate_ephemeral_certs(cert_dir)
         self.ca_bundle_pem = _build_ca_bundle(self.ca_pem, cert_dir)
         self.port: int = 0
@@ -835,8 +833,8 @@ class CloudMITMProxy:
         is_synthetic_guest = x_api_key == GUEST_OFFLINE_API_KEY and not auth and not cookie
         if (not auth and not x_api_key and not cookie) or is_synthetic_guest:
             with self._user_profile_lock:
-                selected = self._last_real_user_profile or self.user_profile
-                if self._served_owner_profile is None:
+                selected = self._served_owner_profile or self._last_real_user_profile or self.user_profile
+                if self._agent_dir is not None and self._served_owner_profile is None:
                     self._served_owner_profile = selected
                 return selected
 
@@ -847,6 +845,8 @@ class CloudMITMProxy:
         with self._user_profile_lock:
             cached = self._user_profile_cache.get(digest)
             if cached is not None and (now - cached[0]) < self._USER_PROFILE_TTL_S:
+                if self._agent_dir is not None and self._served_owner_profile is not None:
+                    return self._served_owner_profile
                 return cached[1]
 
         fwd_headers: dict[str, str] = {
@@ -866,7 +866,6 @@ class CloudMITMProxy:
             profile = fetcher("cloud.comfy.org", fwd_headers)
 
         resolved_real = isinstance(profile, dict) and bool(_extract_profile_id(profile))
-        conflict_cb: Optional[Callable[[str], Any]] = None
         if resolved_real:
             assert isinstance(profile, dict)
             if self._agent_dir is not None:
@@ -874,24 +873,18 @@ class CloudMITMProxy:
             with self._user_profile_lock:
                 self._user_profile_cache[digest] = (now, profile)
                 self._last_real_user_profile = profile
-                prev_id = _extract_profile_id(self._served_owner_profile)
-                new_id = _extract_profile_id(profile)
-                if self._on_owner_conflict is not None and prev_id and new_id and prev_id != new_id:
-                    conflict_cb = self._on_owner_conflict
-                    result = self._served_owner_profile
-                    assert result is not None
-                else:
-                    if self._served_owner_profile is None:
-                        self._served_owner_profile = profile
-                    result = profile
-            if conflict_cb is not None:
-                with contextlib.suppress(Exception):
-                    conflict_cb("resolved real Comfy Cloud account differs from locked agent owner")
-            return result
+                if self._agent_dir is not None:
+                    if self._served_owner_profile is not None:
+                        return self._served_owner_profile
+                    self._served_owner_profile = profile
+                return profile
 
         with self._user_profile_lock:
-            if self._served_owner_profile is None:
-                self._served_owner_profile = self.user_profile
+            if self._agent_dir is not None:
+                selected = self._served_owner_profile or self._last_real_user_profile or self.user_profile
+                if self._served_owner_profile is None:
+                    self._served_owner_profile = selected
+                return selected
             return self.user_profile
 
     async def _dispatch_cloud_http(
@@ -1587,6 +1580,34 @@ def create_loopback_gate_middleware(
     return agent_loopback_gate_middleware
 
 
+def _reset_stopped_agent_host(agent_host: Any) -> bool:
+    """Clear single-use stop latches on comfy_agent.host so agent_host.start() can run again."""
+    host_obj = getattr(agent_host, "_host", None)
+    if host_obj is None:
+        return False
+    thread = getattr(host_obj, "_thread", None)
+    if thread is not None and thread.is_alive():
+        return False
+    stopping = getattr(host_obj, "_stopping", None)
+    if stopping is not None:
+        with contextlib.suppress(Exception):
+            stopping.clear()
+    host_obj._thread = None
+    host_obj._handle = None
+    host_obj._upstream = None
+    if getattr(agent_host, "_failure", None) is not None:
+        agent_host._failure = None
+    setter = getattr(host_obj, "_set", None)
+    if callable(setter):
+        with contextlib.suppress(Exception):
+            setter(state="starting", url=None, reason=None, restarts=0)
+    pub = getattr(agent_host, "_publish_flag", None)
+    if callable(pub):
+        with contextlib.suppress(Exception):
+            pub()
+    return True
+
+
 class PodAgentTunnelManager:
     """Owns the pod MITM proxy, _shim env wrapper, and /__rp_llm_tunnel + /__rp_agent_chat_sync routes."""
 
@@ -1608,7 +1629,6 @@ class PodAgentTunnelManager:
             self.hub,
             self.cert_dir,
             agent_dir=self.agent_dir,
-            on_owner_conflict=self.schedule_agent_restart,
         )
         self._shim_installed = False
         self._started = False
@@ -1635,16 +1655,13 @@ class PodAgentTunnelManager:
                 with contextlib.suppress(Exception):
                     agent_host.stop()
                 self.mitm.reset_owner_tracking()
+                _reset_stopped_agent_host(agent_host)
                 srv = getattr(server.PromptServer, "instance", None)
                 srv_loop = getattr(srv, "loop", None) if srv is not None else None
                 if srv is not None and srv_loop is not None:
                     port = int(getattr(srv, "port", local_port) or local_port)
-                    srv_loop.call_soon_threadsafe(
-                        lambda: srv_loop.call_later(
-                            0.2,
-                            lambda: agent_host.start(srv, "http", "127.0.0.1", port),
-                        )
-                    )
+                    start_cb = functools.partial(agent_host.start, srv, "http", "127.0.0.1", port)
+                    srv_loop.call_soon_threadsafe(srv_loop.call_later, 0.2, start_cb)
             finally:
                 with self._agent_restart_lock:
                     self._agent_restart_pending = False
@@ -1868,20 +1885,26 @@ def _ensure_comfy_agent_host_started(app: web.Application, local_port: int) -> N
                 host_status = raw_status
         needs_restart = (
             (host_thread is not None and not _SHIM_START_CALLED)
-            or (host_status.get("state") == "failed" and host_status.get("reason") == "not_found")
+            or (host_status.get("state") == "failed" and host_status.get("reason") in ("not_found", "stopped"))
         )
         if needs_restart:
             srv = getattr(server.PromptServer, "instance", None)
-            if srv is not None and getattr(srv, "loop", None) is not None:
-                try:
-                    logger.info("Restarting comfy-agent so it inherits COMFY_BIN and scoped LLM MITM proxy env.")
-                    agent_host.stop()
-                    srv.loop.call_later(
-                        0.5,
-                        lambda: agent_host.start(srv, "http", "127.0.0.1", int(getattr(srv, "port", local_port) or local_port)),
-                    )
-                except Exception as exc:
-                    logger.warning("Failed to restart native agent_host under MITM shim: %s", exc)
+            srv_loop = getattr(srv, "loop", None) if srv is not None else None
+            if srv is not None and srv_loop is not None:
+                port = int(getattr(srv, "port", local_port) or local_port)
+
+                def _restart_host_worker() -> None:
+                    try:
+                        logger.info("Restarting comfy-agent so it inherits COMFY_BIN and scoped LLM MITM proxy env.")
+                        with contextlib.suppress(Exception):
+                            agent_host.stop()
+                        _reset_stopped_agent_host(agent_host)
+                        start_cb = functools.partial(agent_host.start, srv, "http", "127.0.0.1", port)
+                        srv_loop.call_soon_threadsafe(srv_loop.call_later, 0.5, start_cb)
+                    except Exception as exc:
+                        logger.warning("Failed to restart native agent_host under MITM shim: %s", exc)
+
+                threading.Thread(target=_restart_host_worker, name="rp-agent-boot-restart", daemon=True).start()
         return
     if getattr(agent_host, "_failure", None) is not None:
         return
