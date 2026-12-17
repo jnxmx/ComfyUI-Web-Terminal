@@ -39,13 +39,25 @@ _SCRUB_ENV_KEYS = frozenset(
 def build_clean_subprocess_env() -> dict[str, str]:
     """Return process env scrubbed of vendor API keys and tool secrets so CLIs use subscriptions only."""
     env = {k: v for k, v in os.environ.items() if k not in _SCRUB_ENV_KEYS}
-    # Ensure ~/.local/bin and ~/.opencode/bin and /opt/homebrew/bin are on PATH
     extra_bins = [
         str(Path.home() / ".local" / "bin"),
         str(Path.home() / ".opencode" / "bin"),
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
     ]
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA", "").strip()
+        localappdata = os.environ.get("LOCALAPPDATA", "").strip()
+        if appdata:
+            extra_bins.append(str(Path(appdata) / "npm"))
+        if localappdata:
+            extra_bins.append(str(Path(localappdata) / "Microsoft" / "WinGet" / "Links"))
+        extra_bins.extend(
+            [
+                str(Path.home() / "scoop" / "shims"),
+                str(Path.home() / ".cargo" / "bin"),
+            ]
+        )
+    else:
+        extra_bins.extend(["/opt/homebrew/bin", "/usr/local/bin"])
     current_path = env.get("PATH", "")
     parts = [p for p in current_path.split(os.pathsep) if p]
     for b in reversed(extra_bins):

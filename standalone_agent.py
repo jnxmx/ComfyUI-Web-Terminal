@@ -41,6 +41,10 @@ WEB_ASSETS_DIR = PLUGIN_DIR / "web_assets"
 MARKER_FILE = PLUGIN_DIR / ".standalone_agent"
 
 GUEST_AUTH_SCRIPT_TAG = b'<script src="/__rp_bridge/guest_auth.js"></script>'
+GUEST_CLEANUP_SCRIPT_TAG = (
+    b'<script>(function(){try{if(window.localStorage.getItem("comfy_api_key")==="rp_guest_offline_key")'
+    b'{window.localStorage.removeItem("comfy_api_key");}}catch(_e){}})();</script>'
+)
 MODEL_SELECTOR_SCRIPT_TAG = b'<script src="/__rp_bridge/agent_model_selector.js"></script>'
 _HEAD_OPEN_RE = re.compile(rb"(<head\b[^>]*>)", re.IGNORECASE)
 _BODY_CLOSE_RE = re.compile(rb"</body>", re.IGNORECASE)
@@ -70,13 +74,14 @@ def _is_allowed_standalone_request(request: web.Request) -> bool:
     return is_trusted_private_remote(request.remote)
 
 
-def _inject_standalone_html(html_bytes: bytes) -> bytes:
+def _inject_standalone_html(html_bytes: bytes, *, inject_guest_auth: bool = True) -> bytes:
     out = html_bytes
-    if GUEST_AUTH_SCRIPT_TAG not in out:
+    head_tag = GUEST_AUTH_SCRIPT_TAG if inject_guest_auth else GUEST_CLEANUP_SCRIPT_TAG
+    if head_tag not in out:
         if _HEAD_OPEN_RE.search(out):
-            out = _HEAD_OPEN_RE.sub(rb"\1\n" + GUEST_AUTH_SCRIPT_TAG, out, count=1)
+            out = _HEAD_OPEN_RE.sub(rb"\1\n" + head_tag, out, count=1)
         else:
-            out = GUEST_AUTH_SCRIPT_TAG + b"\n" + out
+            out = head_tag + b"\n" + out
 
     if MODEL_SELECTOR_SCRIPT_TAG not in out:
         if _BODY_CLOSE_RE.search(out):
@@ -103,8 +108,8 @@ def _decode_response_body(raw: bytes, encoding: str) -> bytes:
     return raw
 
 
-def create_standalone_html_middleware():
-    """Inject guest_auth.js and agent_model_selector.js into GET / / /index.html for private clients."""
+def create_standalone_html_middleware(passthrough_fn: Optional[Callable[[], bool]] = None):
+    """Inject UI selector and conditional guest_auth.js into GET / / /index.html for private clients."""
 
     @web.middleware
     async def standalone_html_inject_middleware(request: web.Request, handler):
@@ -134,10 +139,12 @@ def create_standalone_html_middleware():
 
         if raw_bytes is None:
             return response
-        if GUEST_AUTH_SCRIPT_TAG in raw_bytes and MODEL_SELECTOR_SCRIPT_TAG in raw_bytes:
+        inject_guest = not bool(passthrough_fn()) if passthrough_fn is not None else True
+        req_head_tag = GUEST_AUTH_SCRIPT_TAG if inject_guest else GUEST_CLEANUP_SCRIPT_TAG
+        if req_head_tag in raw_bytes and MODEL_SELECTOR_SCRIPT_TAG in raw_bytes:
             return response
 
-        patched = _inject_standalone_html(raw_bytes)
+        patched = _inject_standalone_html(raw_bytes, inject_guest_auth=inject_guest)
         headers = {
             k: v
             for k, v in response.headers.items()
@@ -246,7 +253,7 @@ def setup(
     _safe_add_route(app, "GET", "/__rp_bridge/agent_model_selector.js", _make_asset_handler("agent_model_selector.js"))
 
     if not any(getattr(mw, "__name__", "") == "standalone_html_inject_middleware" for mw in app.middlewares):
-        app.middlewares.append(create_standalone_html_middleware())
+        app.middlewares.append(create_standalone_html_middleware(passthrough_fn=lambda: manager.hub.passthrough))
 
     logger.info(
         "Standalone remote agent mode ENABLED (provider=%s, trusted private LAN/Tailscale clients only).",

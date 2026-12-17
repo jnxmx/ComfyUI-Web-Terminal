@@ -250,6 +250,13 @@
   }
 
   function selectAll(providerId, modelId, reasoningId, keepMenuOpen) {
+    if (providerId === "comfy_cloud") {
+      try {
+        if (window.localStorage.getItem("comfy_api_key") === "rp_guest_offline_key") {
+          window.localStorage.removeItem("comfy_api_key");
+        }
+      } catch (_e) {}
+    }
     var payload = {
       provider: providerId,
       model: modelId || "",

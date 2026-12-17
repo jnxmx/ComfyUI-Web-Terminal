@@ -26,12 +26,15 @@ DEFAULT_CLAUDE_MODELS: list[dict[str, str]] = [
 
 
 def resolve_claude_bin() -> Optional[str]:
-    found = shutil.which("claude")
+    clean_path = build_clean_subprocess_env().get("PATH")
+    found = shutil.which("claude", path=clean_path)
     if found:
         return found
     candidates = [
         Path.home() / ".claude" / "local" / "claude",
+        Path.home() / ".claude" / "local" / "claude.exe",
         Path.home() / ".local" / "bin" / "claude",
+        Path.home() / ".local" / "bin" / "claude.exe",
         Path("/opt/homebrew/bin/claude"),
         Path("/usr/local/bin/claude"),
         Path.home() / ".npm-global" / "bin" / "claude",

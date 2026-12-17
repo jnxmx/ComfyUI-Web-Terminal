@@ -58,6 +58,7 @@ def _load_package():
 _load_package()
 config_mod = sys.modules["web_terminal_pkg.config"]
 tunnel_mod = sys.modules["web_terminal_pkg.pod_agent_tunnel"]
+opencode_mod = sys.modules["web_terminal_pkg.llm_providers.opencode_cli"]
 router_mod = sys.modules["web_terminal_pkg.llm_providers.router"]
 standalone_mod = sys.modules["web_terminal_pkg.standalone_agent"]
 
@@ -239,13 +240,15 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(mgr.hub.passthrough)
 
                     async with TestClient(TestServer(app)) as client:
-                        # 1. HTML injection works on FileResponse
+                        # 1. HTML injection on FileResponse in default comfy_cloud passthrough=True:
+                        #    injects cleanup snippet + agent_model_selector.js, NOT guest_auth.js
                         r_html = await client.get("/")
                         self.assertEqual(r_html.status, 200)
                         html_txt = await r_html.text()
-                        self.assertIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_txt)
+                        self.assertNotIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_txt)
+                        self.assertIn("rp_guest_offline_key", html_txt)
                         self.assertIn('<script src="/__rp_bridge/agent_model_selector.js"></script>', html_txt)
-                        self.assertLess(html_txt.index("guest_auth.js"), html_txt.index("</head>"))
+                        self.assertLess(html_txt.index("rp_guest_offline_key"), html_txt.index("</head>"))
                         self.assertLess(html_txt.index("agent_model_selector.js"), html_txt.index("</body>"))
 
                         # 2. Static JS assets served
@@ -254,7 +257,7 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(r_js.status, 200)
                             self.assertIn("javascript", r_js.headers.get("Content-Type", ""))
 
-                        # 3. Providers & select toggle passthrough
+                        # 3. Providers & select toggle passthrough; local backend injects guest_auth.js
                         r_prov = await client.get("/__rp_bridge/llm/providers")
                         self.assertEqual(r_prov.status, 200)
                         self.assertTrue((await r_prov.json())["ok"])
@@ -266,6 +269,12 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(r_sel_local.status, 200)
                         self.assertFalse(mgr.hub.passthrough)
 
+                        r_html_local = await client.get("/")
+                        self.assertEqual(r_html_local.status, 200)
+                        html_local = await r_html_local.text()
+                        self.assertIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_local)
+                        self.assertLess(html_local.index("guest_auth.js"), html_local.index("</head>"))
+
                         r_sel_cloud = await client.post(
                             "/__rp_bridge/llm/select",
                             json={"provider": "comfy_cloud", "model": "", "reasoning": ""},
@@ -276,6 +285,38 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                         # 4. Forwarded proxy headers blocked with 403
                         r_fwd = await client.get("/__rp_bridge/llm/providers", headers={"X-Forwarded-For": "203.0.113.5"})
                         self.assertEqual(r_fwd.status, 403)
+
+    def test_opencode_config_models_ready_without_cli_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "opencode"
+            cfg_dir.mkdir()
+            (cfg_dir / "opencode.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "strata_srv": {
+                                "package": "@opencode/ai/providers/openai-compatible",
+                                "settings": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "k"},
+                                "models": {
+                                    "qwen-abliterated": {"modelID": "qwen-abliterated", "name": "Qwen Abliterated"},
+                                    "disabled-one": {"modelID": "x", "disabled": True},
+                                },
+                            },
+                            "builtin": {"models": {"beam-free": {}}},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmp}, clear=False),
+                mock.patch.object(opencode_mod, "resolve_opencode_bin", return_value=None),
+            ):
+                os.environ.pop("OPENCODE_CONFIG", None)
+                info = opencode_mod.probe_opencode_readiness()
+        self.assertTrue(info["ready"])
+        self.assertEqual(info["reason"], "Ready (opencode.json direct)")
+        self.assertEqual([m["id"] for m in info["models"]], ["strata_srv/qwen-abliterated"])
 
 
 if __name__ == "__main__":

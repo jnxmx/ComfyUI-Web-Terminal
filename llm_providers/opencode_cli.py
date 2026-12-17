@@ -31,12 +31,14 @@ _INCOMPATIBLE_PKG_TOKENS = ("anthropic", "google", "gemini", "bedrock", "vertex"
 
 
 def resolve_opencode_bin() -> Optional[str]:
-    found = shutil.which("opencode")
+    clean_path = build_clean_subprocess_env().get("PATH")
+    found = shutil.which("opencode", path=clean_path)
     if found:
         return found
-    candidate = Path.home() / ".opencode" / "bin" / "opencode"
-    if candidate.is_file():
-        return str(candidate)
+    for name in ("opencode", "opencode.exe", "opencode.cmd"):
+        candidate = Path.home() / ".opencode" / "bin" / name
+        if candidate.is_file():
+            return str(candidate)
     return None
 
 
@@ -308,39 +310,85 @@ async def _stream_direct_openai_turn(
                 yield sse_chunk
 
 
+def _list_config_openai_models() -> list[dict[str, str]]:
+    """Discover provider/model IDs configured directly as openai-compatible in opencode.json."""
+    cfg, cfg_dir = _load_opencode_config()
+    if not isinstance(cfg, dict):
+        return []
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for section in ("providers", "provider"):
+        pmap = cfg.get(section)
+        if not isinstance(pmap, dict):
+            continue
+        for prov_id, prov_cfg in pmap.items():
+            if not isinstance(prov_cfg, dict):
+                continue
+            raw_models = prov_cfg.get("models")
+            if not isinstance(raw_models, dict):
+                continue
+            for model_key, model_cfg in raw_models.items():
+                if isinstance(model_cfg, dict) and model_cfg.get("disabled"):
+                    continue
+                full_id = f"{prov_id}/{model_key}"
+                if full_id in seen:
+                    continue
+                if _resolve_direct_openai_target(full_id, config_override=(cfg, cfg_dir)) is None:
+                    continue
+                seen.add(full_id)
+                label = full_id
+                if isinstance(model_cfg, dict) and model_cfg.get("name"):
+                    label = f"{prov_id} · {model_cfg['name']}"
+                models.append({"id": full_id, "label": str(label)})
+    return models
+
+
 def list_opencode_models(opencode_bin: Optional[str] = None) -> list[dict[str, str]]:
     exe = opencode_bin or resolve_opencode_bin()
-    if not exe:
-        return []
-    try:
-        proc = subprocess.run(
-            [exe, "models"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            env=build_clean_subprocess_env(),
-        )
-        if proc.returncode == 0 and proc.stdout:
-            models: list[dict[str, str]] = []
-            for line in proc.stdout.splitlines():
-                mid = line.strip()
-                if not mid or mid.startswith("#") or " " in mid:
-                    continue
-                models.append({"id": mid, "label": mid})
-            return models
-    except Exception:
-        pass
-    return []
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    if exe:
+        try:
+            proc = subprocess.run(
+                [exe, "models"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=build_clean_subprocess_env(),
+            )
+            if proc.returncode == 0 and proc.stdout:
+                for line in proc.stdout.splitlines():
+                    mid = line.strip()
+                    if not mid or mid.startswith("#") or " " in mid or mid in seen:
+                        continue
+                    seen.add(mid)
+                    models.append({"id": mid, "label": mid})
+        except Exception:
+            pass
+    for item in _list_config_openai_models():
+        if item["id"] not in seen:
+            seen.add(item["id"])
+            models.append(item)
+    return models
 
 
 def probe_opencode_readiness() -> dict[str, Any]:
     exe = resolve_opencode_bin()
-    models = list_opencode_models(exe) if exe else []
+    models = list_opencode_models(exe)
+    ready = bool(models) and (exe is not None or bool(_list_config_openai_models()))
+    if exe and models:
+        reason = "Ready (opencode)"
+    elif models:
+        reason = "Ready (opencode.json direct)"
+    elif not exe:
+        reason = "`opencode` CLI not found"
+    else:
+        reason = "No models configured"
     return {
         "id": "opencode",
         "label": "OpenCode",
-        "ready": exe is not None and bool(models),
-        "reason": "Ready (opencode)" if (exe and models) else ("`opencode` CLI not found" if not exe else "No models configured"),
+        "ready": ready,
+        "reason": reason,
         "models": models,
     }
 
@@ -371,8 +419,6 @@ async def stream_opencode_turn(
 
     if direct_target is None:
         exe = resolve_opencode_bin()
-        if not exe:
-            raise RuntimeError("`opencode` CLI not found.")
         models = list_opencode_models(exe)
         avail_ids = [m["id"] for m in models]
         selected_model = _apply_reasoning_variant(
@@ -380,9 +426,13 @@ async def stream_opencode_turn(
             reasoning,
             avail_ids,
         )
-        if not selected_model:
-            raise RuntimeError("No OpenCode model selected or available.")
-        direct_target = _resolve_direct_openai_target(selected_model)
+        if selected_model:
+            direct_target = _resolve_direct_openai_target(selected_model)
+        if direct_target is None:
+            if not exe:
+                raise RuntimeError("`opencode` CLI not found.")
+            if not selected_model:
+                raise RuntimeError("No OpenCode model selected or available.")
     else:
         exe = None
 

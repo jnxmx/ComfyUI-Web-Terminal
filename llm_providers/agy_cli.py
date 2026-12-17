@@ -26,12 +26,17 @@ DEFAULT_AGY_MODELS: list[dict[str, str]] = [
 
 
 def resolve_agy_bin() -> Optional[str]:
-    found = shutil.which("agy")
+    clean_path = build_clean_subprocess_env().get("PATH")
+    found = shutil.which("agy", path=clean_path)
     if found:
         return found
-    candidate = Path.home() / ".local" / "bin" / "agy"
-    if candidate.is_file():
-        return str(candidate)
+    for candidate in (
+        Path.home() / ".local" / "bin" / "agy",
+        Path.home() / ".local" / "bin" / "agy.exe",
+        Path.home() / ".local" / "bin" / "agy.cmd",
+    ):
+        if candidate.is_file():
+            return str(candidate)
     return None
 
 
