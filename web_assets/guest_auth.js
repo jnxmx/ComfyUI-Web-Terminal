@@ -19,6 +19,8 @@
     "platform.comfy.org": true
   };
   var STUB_PATHS = {
+    "/auth/token": true,
+    "/api/auth/token": true,
     "/customers": true,
     "/customers/balance": true,
     "/api/user": true,
@@ -155,12 +157,59 @@
     };
   }
 
+  function encodeBase64Url(str) {
+    try {
+      var bytes = typeof TextEncoder !== "undefined"
+        ? new TextEncoder().encode(str)
+        : null;
+      var bin = "";
+      if (bytes) {
+        for (var i = 0; i < bytes.length; i++) {
+          bin += String.fromCharCode(bytes[i]);
+        }
+      } else {
+        bin = unescape(encodeURIComponent(str));
+      }
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  function makeSyntheticJwt(ident) {
+    var header = encodeBase64Url(JSON.stringify({ alg: "none", typ: "JWT" }));
+    var payload = encodeBase64Url(
+      JSON.stringify({
+        sub: ident.userId,
+        email: ident.email,
+        name: ident.name,
+        workspace_id: ident.workspaceId,
+        exp: 4070908800
+      })
+    );
+    return (header || "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0") + "." + (payload || "e30") + ".sig";
+  }
+
+  function extractWorkspaceIdFromBody(body) {
+    if (typeof body !== "string" || !body) return "";
+    try {
+      var parsed = JSON.parse(body);
+      if (parsed && typeof parsed === "object") {
+        var ws = parsed.workspace_id || parsed.workspaceId || "";
+        return ws ? String(ws).trim() : "";
+      }
+    } catch (_e) {}
+    return "";
+  }
+
   function makeWorkspaceObject(workspaceId) {
     return {
       id: workspaceId,
       name: workspaceId === DEFAULT_WORKSPACE_ID ? "Cloud Agent Workspace" : "Personal Workspace",
       role: "owner",
       type: "personal",
+      auth_method: "api_key",
+      permissions: [],
       created_at: "2026-01-01T00:00:00.000Z",
       joined_at: "2026-01-01T00:00:00.000Z"
     };
@@ -205,7 +254,7 @@
     }
   }
 
-  function buildCloudStub(rawUrl, reqIdentity) {
+  function buildCloudStub(rawUrl, reqIdentity, reqBody) {
     var u = parseTargetUrl(rawUrl);
     if (!u) return null;
     var host = (u.hostname || "").toLowerCase();
@@ -220,7 +269,31 @@
     }
 
     var ident = resolveIdentity(reqIdentity);
+    var bodyWs = extractWorkspaceIdFromBody(reqBody);
+    if (bodyWs) {
+      ident = {
+        workspaceId: bodyWs,
+        userId: ident.userId,
+        email: ident.email,
+        name: ident.name
+      };
+    }
     var wsObj = makeWorkspaceObject(ident.workspaceId);
+
+    if (path === "/api/auth/token" || path === "/auth/token") {
+      return {
+        token: makeSyntheticJwt(ident),
+        expires_at: "2099-01-01T00:00:00.000Z",
+        user_id: ident.userId,
+        workspace: {
+          id: wsObj.id,
+          name: wsObj.name,
+          type: wsObj.type
+        },
+        role: wsObj.role,
+        permissions: []
+      };
+    }
 
     if (path === "/customers") {
       return {
@@ -304,9 +377,9 @@
     return null;
   }
 
-  function matchGuestStub(rawUrl, reqIdentity) {
+  function matchGuestStub(rawUrl, reqIdentity, reqBody) {
     if (!isGuestActive()) return null;
-    return buildCloudStub(rawUrl, reqIdentity);
+    return buildCloudStub(rawUrl, reqIdentity, reqBody);
   }
 
   function makeJsonResponse(stub) {
@@ -331,12 +404,13 @@
           ? input.href
           : (input && input.url) || "";
       var reqHeaders = (init && init.headers) || (input && typeof input === "object" && input.headers) || null;
+      var reqBody = (init && init.body) || null;
       var reqIdentity = extractIdentityFromHeaders(reqHeaders);
-      var stub = matchGuestStub(url, reqIdentity);
+      var stub = matchGuestStub(url, reqIdentity, reqBody);
       if (stub !== null) {
         return Promise.resolve(makeJsonResponse(stub));
       }
-      var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(url, reqIdentity);
+      var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(url, reqIdentity, reqBody);
       if (fallbackStub !== null) {
         return origFetch(input, init).then(
           function (resp) {
@@ -379,9 +453,9 @@
       }
     };
 
-    XHR.prototype.send = function () {
+    XHR.prototype.send = function (body) {
       var reqIdentity = extractIdentityFromHeaders(this.__rpHeaders);
-      var stub = matchGuestStub(this.__rpUrl, reqIdentity);
+      var stub = matchGuestStub(this.__rpUrl, reqIdentity, body);
       if (stub === null) {
         return origSend.apply(this, arguments);
       }
