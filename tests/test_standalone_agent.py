@@ -60,6 +60,7 @@ def _load_package():
 _load_package()
 config_mod = sys.modules["web_terminal_pkg.config"]
 tunnel_mod = sys.modules["web_terminal_pkg.pod_agent_tunnel"]
+sse_mod = sys.modules["web_terminal_pkg.llm_providers.anthropic_sse"]
 agy_mod = sys.modules["web_terminal_pkg.llm_providers.agy_cli"]
 opencode_mod = sys.modules["web_terminal_pkg.llm_providers.opencode_cli"]
 router_mod = sys.modules["web_terminal_pkg.llm_providers.router"]
@@ -501,6 +502,7 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
             return proc
 
         with (
+            mock.patch.dict(os.environ, {"COMFY_AGY_DISABLE_ACP": "1"}, clear=False),
             mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/bin/agy"),
             mock.patch.object(agy_mod, "list_agy_models", return_value=avail),
             mock.patch.object(asyncio, "create_subprocess_exec", side_effect=_exec_ok),
@@ -527,6 +529,7 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
             return proc
 
         with (
+            mock.patch.dict(os.environ, {"COMFY_AGY_DISABLE_ACP": "1"}, clear=False),
             mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/bin/agy"),
             mock.patch.object(agy_mod, "list_agy_models", return_value=[]),
             mock.patch.object(asyncio, "create_subprocess_exec", side_effect=_exec_retry),
@@ -538,6 +541,232 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("--effort", calls_retry[1])
         self.assertNotIn("--effort", calls_retry[2])
         self.assertIn("RECOVERED", "".join(chunks2))
+
+    def test_streaming_tool_call_splitter_and_delta_prompt(self):
+        splitter = sse_mod.StreamingToolCallSplitter()
+        # Feed fragments splitting <comfy_tool_call> and </comfy_tool_call> across boundaries
+        chunks = [
+            "Checking<",
+            "comfy_tool_",
+            'call>{"name":"open_work',
+            'flow","input":{"id":"moss.json"}}</comfy_tool_',
+            'call> and <comfy_tool_call>{"name":"validate","input":{}}</comfy_tool_call> done',
+        ]
+        blocks = []
+        for ch in chunks:
+            blocks.extend(splitter.feed(ch))
+        blocks.extend(splitter.flush())
+
+        self.assertEqual(blocks[0], {"type": "text", "text": "Checking"})
+        self.assertEqual(blocks[1]["type"], "tool_use")
+        self.assertEqual(blocks[1]["name"], "open_workflow")
+        self.assertEqual(blocks[1]["input"], {"id": "moss.json"})
+        self.assertEqual(blocks[2], {"type": "text", "text": " and "})
+        self.assertEqual(blocks[3]["type"], "tool_use")
+        self.assertEqual(blocks[3]["name"], "validate")
+        self.assertEqual(blocks[4], {"type": "text", "text": " done"})
+
+        # Delta prompt + inline image extraction
+        body = {
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "OLD_TURN"}]},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "show", "input": {}}]},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "t1",
+                            "content": [
+                                {"type": "text", "text": "NEW_RESULT_DATA"},
+                                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "QUJD"}},
+                            ],
+                        }
+                    ],
+                },
+            ]
+        }
+        delta = sse_mod.build_cli_delta_prompt(body, start_index=2)
+        self.assertNotIn("OLD_TURN", delta)
+        self.assertIn("NEW_RESULT_DATA", delta)
+        imgs = sse_mod.extract_acp_image_blocks(body, start_index=2)
+        self.assertEqual(imgs, [{"type": "image", "mimeType": "image/jpeg", "data": "QUJD"}])
+
+    def test_list_agy_models_ttl_cache(self):
+        with agy_mod._MODELS_CACHE_LOCK:
+            agy_mod._MODELS_CACHE = None
+            agy_mod._MODELS_CACHE_AT = 0.0
+        fake_proc = mock.Mock(returncode=0, stdout="gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n", stderr="")
+        with mock.patch.object(subprocess, "run", return_value=fake_proc) as run_mock:
+            m1 = agy_mod.list_agy_models("/usr/bin/agy")
+            m2 = agy_mod.list_agy_models("/usr/bin/agy")
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertEqual(m1, m2)
+            m3 = agy_mod.list_agy_models("/usr/bin/agy", force=True)
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(m3[0]["id"], "gemini-4-hydrogen-low")
+        with agy_mod._MODELS_CACHE_LOCK:
+            agy_mod._MODELS_CACHE = None
+            agy_mod._MODELS_CACHE_AT = 0.0
+
+    async def test_agy_acp_multi_turn_reuse_cancel_and_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            log_file = tmp_path / "acp_calls.jsonl"
+            fake_server = tmp_path / "fake_agy_acp.py"
+            fake_server.write_text(
+                f"""
+import json, sys, time
+log_path = {str(log_file)!r}
+sessions = 0
+
+def record(obj):
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj) + "\\n")
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    rid = msg.get("id")
+    params = msg.get("params") or {{}}
+    record({{"method": method, "id": rid, "params": params}})
+    if method == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1, "agentCapabilities": {{"promptCapabilities": {{"image": True}}}}}}}})
+    elif method == "session/new":
+        sessions += 1
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": f"sid-{{sessions}}", "models": {{"availableModels": [{{"modelId": "gemini-4-hydrogen-low", "name": "H Low"}}, {{"modelId": "gemini-pro-orchestrator-neon", "name": "Orch"}}]}}}}}})
+    elif method == "session/set_model":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/set_config_option":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/close":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        sid = params["sessionId"]
+        prompt = params["prompt"]
+        txt = prompt[0]["text"]
+        if "HANG_FOR_CANCEL" in txt:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Partial"}}}}}}}})
+            while True:
+                extra = sys.stdin.readline()
+                if not extra:
+                    break
+                em = json.loads(extra)
+                record({{"method": em.get("method"), "params": em.get("params")}})
+                if em.get("method") == "session/cancel":
+                    send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "cancelled"}}}})
+                    break
+        elif "FULL_CONTEXT_CHECK" in txt:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "Need <comfy_tool_call>{{\\"name\\": \\"ls_nodes\\", \\"input\\": {{}}}}</comfy_tool_call>"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+        else:
+            send({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"ACP_OK len={{len(txt)}} imgs={{len(prompt)-1}}"}}}}}}}})
+            send({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn"}}}})
+""",
+                encoding="utf-8",
+            )
+
+            orig_cmd = agy_mod._AgyAcpClient._acp_command
+
+            def _fake_acp_cmd(self):
+                return [sys.executable, "-u", str(fake_server)]
+
+            agy_mod._update_models_cache([{"id": "gemini-4-hydrogen-low", "label": "H Low"}])
+            big_filler = "X" * 130_000
+            body1 = {
+                "system": "SYS",
+                "tools": [{"name": "ls_nodes", "description": "list", "input_schema": {"type": "object", "properties": {}}}],
+                "messages": [{"role": "user", "content": f"FULL_CONTEXT_CHECK {big_filler}"}],
+            }
+            body2 = {
+                **body1,
+                "messages": body1["messages"]
+                + [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ls_nodes", "input": {}}]},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "tool_result", "tool_use_id": "t1", "content": "NODE_42"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+                        ],
+                    },
+                ],
+            }
+            body3_new_chat = {
+                **body1,
+                "messages": [{"role": "user", "content": "BRAND_NEW_CHAT"}],
+            }
+
+            with (
+                mock.patch.dict(os.environ, {"COMFY_AGY_DISABLE_ACP": ""}, clear=False),
+                mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/bin/agy"),
+                mock.patch.object(agy_mod._AgyAcpClient, "_acp_command", _fake_acp_cmd),
+            ):
+                try:
+                    # Turn 1: full >130KB prompt must NOT be truncated, streams text + tool_use
+                    out1 = "".join([c async for c in agy_mod.stream_agy_turn(body1, model="gemini-4-hydrogen-low")])
+                    self.assertIn("ls_nodes", out1)
+                    self.assertIn('"stop_reason": "tool_use"', out1)
+
+                    # Turn 2: reuses sid-1 and sends ONLY delta + 1 inline image (NOT big_filler)
+                    out2 = "".join([c async for c in agy_mod.stream_agy_turn(body2, model="gemini-4-hydrogen-low")])
+                    self.assertIn("ACP_OK", out2)
+                    self.assertIn("imgs=1", out2)
+
+                    # Turn 3: new chat prefix mismatch -> creates sid-2
+                    out3 = "".join([c async for c in agy_mod.stream_agy_turn(body3_new_chat, model="gemini-4-hydrogen-low")])
+                    self.assertIn("ACP_OK", out3)
+
+                    # Turn 4: cancellation mid-turn sends session/cancel
+                    body_cancel = {
+                        "system": "SYS",
+                        "tools": [],
+                        "messages": [{"role": "user", "content": "HANG_FOR_CANCEL"}],
+                    }
+                    agen = agy_mod.stream_agy_turn(body_cancel, model="gemini-4-hydrogen-low")
+                    first_chunk = await agen.__anext__()
+                    self.assertIn("message_start", first_chunk)
+                    await agen.aclose()
+                finally:
+                    await agy_mod.shutdown_agy_acp()
+
+            calls = [json.loads(l) for l in log_file.read_text(encoding="utf-8").splitlines() if l.strip()]
+            new_calls = [c for c in calls if c["method"] == "session/new"]
+            prompt_calls = [c for c in calls if c["method"] == "session/prompt"]
+            cancel_calls = [c for c in calls if c["method"] == "session/cancel"]
+            self.assertEqual(len(new_calls), 3)  # sid-1 (turns 1+2), sid-2 (turn 3), sid-3 (turn 4 cancel)
+            self.assertEqual(prompt_calls[0]["params"]["sessionId"], "sid-1")
+            self.assertGreater(len(prompt_calls[0]["params"]["prompt"][0]["text"]), 130_000)
+            self.assertEqual(prompt_calls[1]["params"]["sessionId"], "sid-1")
+            delta_txt = prompt_calls[1]["params"]["prompt"][0]["text"]
+            self.assertIn("NODE_42", delta_txt)
+            self.assertNotIn("FULL_CONTEXT_CHECK", delta_txt)
+            self.assertEqual(prompt_calls[2]["params"]["sessionId"], "sid-2")
+            self.assertGreaterEqual(len(cancel_calls), 1)
+            self.assertIsNotNone(orig_cmd)
+
+            # Fallback test: when ACP startup fails, falls back to _stream_agy_print_turn
+            async def _fake_print(*_a, **_kw):
+                yield "PRINT_FALLBACK_OK"
+
+            with (
+                mock.patch.dict(os.environ, {"COMFY_AGY_DISABLE_ACP": ""}, clear=False),
+                mock.patch.object(agy_mod, "resolve_agy_bin", return_value="/usr/bin/agy"),
+                mock.patch.object(agy_mod._acp_manager, "stream_turn", side_effect=agy_mod._AcpStartupError("acp down")),
+                mock.patch.object(agy_mod, "_stream_agy_print_turn", side_effect=_fake_print),
+            ):
+                fb = [c async for c in agy_mod.stream_agy_turn(body1, model="gemini-4-hydrogen-low")]
+            self.assertEqual(fb, ["PRINT_FALLBACK_OK"])
 
 
 if __name__ == "__main__":

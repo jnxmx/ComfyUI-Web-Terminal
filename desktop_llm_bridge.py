@@ -443,6 +443,14 @@ class BridgeSupervisor:
         for task in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
+        agy_mod_name = f"{__package__}.llm_providers.agy_cli" if __package__ else "_comfy_web_terminal_bridge_pkg.llm_providers.agy_cli"
+        agy_mod = sys.modules.get(agy_mod_name)
+        shutdown_fn = getattr(agy_mod, "shutdown_agy_acp", None) if agy_mod is not None else None
+        if callable(shutdown_fn):
+            with contextlib.suppress(Exception):
+                res = shutdown_fn()
+                if asyncio.iscoroutine(res):
+                    await res
 
     async def _reconcile_targets(self, desired: list[str]) -> None:
         desired_set = set(desired)

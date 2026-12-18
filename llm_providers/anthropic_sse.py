@@ -10,6 +10,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+_TOOL_CALL_OPEN = "<comfy_tool_call>"
+_TOOL_CALL_CLOSE = "</comfy_tool_call>"
 _TOOL_CALL_RE = re.compile(
     r"<comfy_tool_call>\s*(\{.*?\})\s*</comfy_tool_call>",
     re.DOTALL,
@@ -406,6 +408,54 @@ def _assemble_prompt_sections(
     return "\n\n".join(sections)
 
 
+def _render_message_block(
+    msg: dict[str, Any],
+    *,
+    m_idx: int,
+    staged_images: dict[tuple[int, int, Optional[int]], Path],
+    can_read_staged_files: bool,
+) -> str:
+    role = str(msg.get("role") or "user").capitalize()
+    content = msg.get("content")
+    if isinstance(content, str):
+        return f"[{role}]\n{content}"
+    if not isinstance(content, list):
+        return ""
+    msg_chunks: list[str] = []
+    for b_idx, block in enumerate(content):
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            txt = str(block.get("text") or "")
+            if txt:
+                msg_chunks.append(txt)
+        elif btype == "image":
+            spath = staged_images.get((m_idx, b_idx, None)) or staged_images.get((m_idx, b_idx))
+            if spath is not None and can_read_staged_files:
+                msg_chunks.append(f"[Attached Image file path (inspect with your file/image tool): {spath}]")
+            else:
+                msg_chunks.append("[Attached Image]")
+        elif btype == "tool_use":
+            call_obj = {"name": block.get("name"), "input": block.get("input") or {}}
+            msg_chunks.append(
+                f"[Tool Call id={block.get('id')}]\n<comfy_tool_call>{json.dumps(call_obj, ensure_ascii=False)}</comfy_tool_call>"
+            )
+        elif btype == "tool_result":
+            res_txt = _stringify_tool_result_content(
+                block.get("content"),
+                m_idx=m_idx,
+                b_idx=b_idx,
+                staged_images=staged_images,
+                can_read_staged_files=can_read_staged_files,
+            )
+            err_tag = " (is_error=true)" if block.get("is_error") else ""
+            msg_chunks.append(f"[Tool Result for id={block.get('tool_use_id')}{err_tag}]\n{res_txt}")
+    if not msg_chunks:
+        return ""
+    return f"[{role}]\n" + "\n".join(msg_chunks)
+
+
 def build_cli_prompt(
     body: dict[str, Any],
     *,
@@ -433,45 +483,14 @@ def build_cli_prompt(
     for m_idx, msg in enumerate(body.get("messages") or []):
         if not isinstance(msg, dict):
             continue
-        role = str(msg.get("role") or "user").capitalize()
-        content = msg.get("content")
-        if isinstance(content, str):
-            transcript_blocks.append(f"[{role}]\n{content}")
-            continue
-        if not isinstance(content, list):
-            continue
-        msg_chunks: list[str] = []
-        for b_idx, block in enumerate(content):
-            if not isinstance(block, dict):
-                continue
-            btype = block.get("type")
-            if btype == "text":
-                txt = str(block.get("text") or "")
-                if txt:
-                    msg_chunks.append(txt)
-            elif btype == "image":
-                spath = staged_images.get((m_idx, b_idx, None)) or staged_images.get((m_idx, b_idx))
-                if spath is not None and can_read_staged_files:
-                    msg_chunks.append(f"[Attached Image file path (inspect with your file/image tool): {spath}]")
-                else:
-                    msg_chunks.append("[Attached Image]")
-            elif btype == "tool_use":
-                call_obj = {"name": block.get("name"), "input": block.get("input") or {}}
-                msg_chunks.append(
-                    f"[Tool Call id={block.get('id')}]\n<comfy_tool_call>{json.dumps(call_obj, ensure_ascii=False)}</comfy_tool_call>"
-                )
-            elif btype == "tool_result":
-                res_txt = _stringify_tool_result_content(
-                    block.get("content"),
-                    m_idx=m_idx,
-                    b_idx=b_idx,
-                    staged_images=staged_images,
-                    can_read_staged_files=can_read_staged_files,
-                )
-                err_tag = " (is_error=true)" if block.get("is_error") else ""
-                msg_chunks.append(f"[Tool Result for id={block.get('tool_use_id')}{err_tag}]\n{res_txt}")
-        if msg_chunks:
-            transcript_blocks.append(f"[{role}]\n" + "\n".join(msg_chunks))
+        rendered = _render_message_block(
+            msg,
+            m_idx=m_idx,
+            staged_images=staged_images,
+            can_read_staged_files=can_read_staged_files,
+        )
+        if rendered:
+            transcript_blocks.append(rendered)
 
     prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
     if max_chars <= 0 or len(prompt) <= max_chars:
@@ -537,6 +556,164 @@ def build_cli_prompt(
         sys_block = _trim_head_tail(sys_block, avail_sys, "\n...[system instructions trimmed]...\n") if avail_sys > 0 else ""
         prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
     return prompt
+
+
+_VALID_ACP_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+
+def _normalize_acp_mime(raw_media: Any) -> str:
+    media = str(raw_media or "image/png").split(";")[0].strip().lower()
+    if media == "image/jpg":
+        media = "image/jpeg"
+    return media if media in _VALID_ACP_MIME_TYPES else "image/png"
+
+
+def extract_acp_image_blocks(
+    body: dict[str, Any],
+    *,
+    start_index: int = 0,
+    max_bytes: int = 12 * 1024 * 1024,
+) -> list[dict[str, str]]:
+    """Collect inline base64 ACP image blocks from messages[start_index:]."""
+    blocks: list[dict[str, str]] = []
+    messages = body.get("messages") or []
+    for m_idx in range(max(0, start_index), len(messages)):
+        msg = messages[m_idx]
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            itype = item.get("type")
+            sources: list[dict[str, Any]] = []
+            if itype == "image":
+                src = item.get("source")
+                if isinstance(src, dict):
+                    sources.append(src)
+            elif itype == "tool_result" and isinstance(item.get("content"), list):
+                for sub in item.get("content") or []:
+                    if isinstance(sub, dict) and sub.get("type") == "image":
+                        src = sub.get("source")
+                        if isinstance(src, dict):
+                            sources.append(src)
+            for src in sources:
+                if src.get("type") != "base64":
+                    continue
+                data = str(src.get("data") or "").strip()
+                if not data or (len(data) * 3 // 4) > max_bytes:
+                    continue
+                blocks.append(
+                    {
+                        "type": "image",
+                        "mimeType": _normalize_acp_mime(src.get("media_type")),
+                        "data": data,
+                    }
+                )
+    return blocks
+
+
+def build_cli_delta_prompt(body: dict[str, Any], start_index: int) -> str:
+    """Render only new messages[start_index:] for continuation inside an existing stateful session."""
+    messages = body.get("messages") or []
+    delta_blocks: list[str] = []
+    empty_staged: dict[tuple[int, int, Optional[int]], Path] = {}
+    for m_idx in range(max(0, start_index), len(messages)):
+        msg = messages[m_idx]
+        if not isinstance(msg, dict):
+            continue
+        rendered = _render_message_block(
+            msg,
+            m_idx=m_idx,
+            staged_images=empty_staged,
+            can_read_staged_files=False,
+        )
+        if rendered:
+            delta_blocks.append(rendered)
+    reminder = (
+        "Continue the task. If you need to call a ComfyUI tool, emit valid JSON inside "
+        '<comfy_tool_call>{"name": "...", "input": {...}}</comfy_tool_call> tags and stop to wait for the result.'
+    )
+    if not delta_blocks:
+        return reminder
+    return "\n\n".join(delta_blocks) + "\n\n" + reminder
+
+
+def _parse_single_tool_call(raw_json: str, full_tag: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw_json)
+        if isinstance(parsed, dict) and isinstance(parsed.get("name"), str) and parsed["name"].strip():
+            tool_input = parsed.get("input")
+            if not isinstance(tool_input, dict):
+                tool_input = {}
+            return {
+                "type": "tool_use",
+                "id": f"toolu_{uuid.uuid4().hex[:20]}",
+                "name": parsed["name"].strip(),
+                "input": tool_input,
+            }
+    except Exception:
+        pass
+    return {"type": "text", "text": full_tag}
+
+
+class StreamingToolCallSplitter:
+    """Incrementally split streamed text deltas into text and <comfy_tool_call> blocks."""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._in_tag = False
+
+    def _trailing_open_prefix_len(self, text: str) -> int:
+        max_check = min(len(text), len(_TOOL_CALL_OPEN) - 1)
+        for length in range(max_check, 0, -1):
+            if _TOOL_CALL_OPEN.startswith(text[-length:]):
+                return length
+        return 0
+
+    def feed(self, chunk: str) -> list[dict[str, Any]]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        blocks: list[dict[str, Any]] = []
+        while self._buf:
+            if not self._in_tag:
+                open_idx = self._buf.find(_TOOL_CALL_OPEN)
+                if open_idx != -1:
+                    if open_idx > 0:
+                        blocks.append({"type": "text", "text": self._buf[:open_idx]})
+                    self._buf = self._buf[open_idx + len(_TOOL_CALL_OPEN) :]
+                    self._in_tag = True
+                    continue
+                hold = self._trailing_open_prefix_len(self._buf)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    blocks.append({"type": "text", "text": self._buf[:emit_len]})
+                    self._buf = self._buf[emit_len:]
+                break
+
+            close_idx = self._buf.find(_TOOL_CALL_CLOSE)
+            if close_idx == -1:
+                break
+            raw_inner = self._buf[:close_idx].strip()
+            full_tag = f"{_TOOL_CALL_OPEN}{self._buf[:close_idx]}{_TOOL_CALL_CLOSE}"
+            self._buf = self._buf[close_idx + len(_TOOL_CALL_CLOSE) :]
+            self._in_tag = False
+            blocks.append(_parse_single_tool_call(raw_inner, full_tag))
+        return blocks
+
+    def flush(self) -> list[dict[str, Any]]:
+        if not self._buf:
+            return []
+        rem = self._buf
+        was_in_tag = self._in_tag
+        self._buf = ""
+        self._in_tag = False
+        if was_in_tag:
+            return [{"type": "text", "text": f"{_TOOL_CALL_OPEN}{rem}"}]
+        return parse_cli_tool_calls(rem) if _TOOL_CALL_OPEN in rem else [{"type": "text", "text": rem}]
 
 
 def parse_cli_tool_calls(text: str) -> list[dict[str, Any]]:
