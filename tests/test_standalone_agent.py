@@ -592,6 +592,45 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
         imgs = sse_mod.extract_acp_image_blocks(body, start_index=2)
         self.assertEqual(imgs, [{"type": "image", "mimeType": "image/jpeg", "data": "QUJD"}])
 
+        # Delta max_chars trimming keeps head, tail, and tool-call reminder
+        big_delta_body = {
+            "messages": [
+                {"role": "user", "content": "HEAD_DELTA_" + ("M" * 2000) + "_TAIL_DELTA"},
+            ]
+        }
+        trimmed_delta = sse_mod.build_cli_delta_prompt(big_delta_body, start_index=0, max_chars=1000)
+        self.assertLessEqual(len(trimmed_delta), 1000)
+        self.assertIn("HEAD_DELTA_", trimmed_delta)
+        self.assertIn("_TAIL_DELTA", trimmed_delta)
+        self.assertIn("<comfy_tool_call>", trimmed_delta)
+
+        # Realistic 115KB system + 85KB tools + user message at end must fit in 150KB ACP budget and keep user message
+        mgr = agy_mod._AgyAcpManager()
+        heavy_tools = [
+            {
+                "name": f"tool_{i}",
+                "description": "Detailed tool documentation " * 25,
+                "input_schema": {
+                    "type": "object",
+                    "description": "Schema docs " * 15,
+                    "properties": {f"arg_{j}": {"type": "string", "description": "desc " * 15} for j in range(10)},
+                },
+            }
+            for i in range(40)
+        ]
+        heavy_body = {
+            "system": "SYS_HEAD " + ("S" * 115_000) + " SYS_TAIL",
+            "tools": heavy_tools,
+            "messages": [
+                {"role": "user", "content": "FINAL_USER_TASK_PRESERVED"},
+            ],
+        }
+        acp_blocks = mgr._build_acp_prompt_blocks(heavy_body, matched_prefix_len=0)
+        acp_text = acp_blocks[0]["text"]
+        self.assertLessEqual(len(acp_text), agy_mod._ACP_MAX_PROMPT_CHARS)
+        self.assertIn("[Conversation Transcript]", acp_text)
+        self.assertIn("FINAL_USER_TASK_PRESERVED", acp_text)
+
     def test_list_agy_models_ttl_cache(self):
         with agy_mod._MODELS_CACHE_LOCK:
             agy_mod._MODELS_CACHE = None

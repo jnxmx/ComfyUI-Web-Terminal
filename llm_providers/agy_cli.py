@@ -46,6 +46,7 @@ _MODELS_CACHE: Optional[list[dict[str, str]]] = None
 _MODELS_CACHE_AT: float = 0.0
 
 _ACP_MAX_LINE_BYTES = 16 * 1024 * 1024
+_ACP_MAX_PROMPT_CHARS = 150_000
 _ACP_INIT_TIMEOUT_S = 20.0
 _ACP_SESSION_TIMEOUT_S = 30.0
 _ACP_TURN_TIMEOUT_S = 600.0
@@ -661,10 +662,10 @@ class _AgyAcpManager:
                 and messages[start_idx].get("role") == "assistant"
             ):
                 start_idx += 1
-            text = build_cli_delta_prompt(body, start_idx)
+            text = build_cli_delta_prompt(body, start_idx, max_chars=_ACP_MAX_PROMPT_CHARS)
             images = extract_acp_image_blocks(body, start_index=start_idx)
         else:
-            text = build_cli_prompt(body, can_read_staged_files=False, max_chars=0)
+            text = build_cli_prompt(body, can_read_staged_files=False, max_chars=_ACP_MAX_PROMPT_CHARS)
             images = extract_acp_image_blocks(body, start_index=0)
         blocks: list[dict[str, str]] = [{"type": "text", "text": text}]
         blocks.extend(images)

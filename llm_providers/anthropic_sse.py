@@ -615,7 +615,7 @@ def extract_acp_image_blocks(
     return blocks
 
 
-def build_cli_delta_prompt(body: dict[str, Any], start_index: int) -> str:
+def build_cli_delta_prompt(body: dict[str, Any], start_index: int, *, max_chars: int = 0) -> str:
     """Render only new messages[start_index:] for continuation inside an existing stateful session."""
     messages = body.get("messages") or []
     delta_blocks: list[str] = []
@@ -638,7 +638,14 @@ def build_cli_delta_prompt(body: dict[str, Any], start_index: int) -> str:
     )
     if not delta_blocks:
         return reminder
-    return "\n\n".join(delta_blocks) + "\n\n" + reminder
+    joined = "\n\n".join(delta_blocks)
+    if max_chars > 0:
+        budget = max_chars - len(reminder) - 2
+        if budget <= 0:
+            return reminder[:max_chars]
+        if len(joined) > budget:
+            joined = _trim_head_tail(joined, budget, "\n...[tool output trimmed]...\n")
+    return joined + "\n\n" + reminder
 
 
 def _parse_single_tool_call(raw_json: str, full_tag: str) -> dict[str, Any]:
