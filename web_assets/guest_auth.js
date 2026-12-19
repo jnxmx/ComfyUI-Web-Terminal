@@ -468,7 +468,45 @@
     } catch (_err) {}
   }
 
-  ensureGuestKey();
+  function isLoopbackHostname(hostname) {
+    var h = String(hostname || "").toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  }
+
+  function toCloudProxyUrl(rawUrl) {
+    if (window.__rpCloudProxyEnabled !== true) return null;
+    if (!window.location || isLoopbackHostname(window.location.hostname)) return null;
+    var u = parseTargetUrl(rawUrl);
+    if (!u) return null;
+    if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+    var host = (u.hostname || "").toLowerCase();
+    if (!CLOUD_HOSTS[host]) return null;
+    var path = u.pathname || "/";
+    return "/__rp_bridge/cloud_proxy/" + host + path + (u.search || "");
+  }
+
+  function fetchViaProxy(proxyUrl, input, init) {
+    var opts = {};
+    if (init && typeof init === "object") {
+      for (var k in init) {
+        if (Object.prototype.hasOwnProperty.call(init, k)) opts[k] = init[k];
+      }
+    }
+    if (input && typeof input === "object" && !(typeof URL !== "undefined" && input instanceof URL)) {
+      if (opts.method === undefined && input.method) opts.method = input.method;
+      if (opts.headers === undefined && input.headers) opts.headers = input.headers;
+      if (opts.signal === undefined && input.signal) opts.signal = input.signal;
+      if (opts.body === undefined && input.body !== undefined && input.body !== null) {
+        opts.body = input.body;
+      }
+    }
+    opts.credentials = "same-origin";
+    return origFetch(proxyUrl, opts);
+  }
+
+  if (!window.__rpGuestDisabled) {
+    ensureGuestKey();
+  }
 
   var origFetch = window.fetch ? window.fetch.bind(window) : null;
   if (origFetch) {
@@ -485,9 +523,11 @@
       if (stub !== null) {
         return Promise.resolve(makeJsonResponse(stub));
       }
+      var proxyUrl = toCloudProxyUrl(url);
       var fallbackStub = window.__rpGuestDisabled ? null : buildCloudStub(url, reqIdentity, reqBody);
       if (fallbackStub !== null) {
-        return origFetch(input, init).then(
+        var reqPromise = proxyUrl ? fetchViaProxy(proxyUrl, input, init) : origFetch(input, init);
+        return reqPromise.then(
           function (resp) {
             if (!resp || !resp.ok) {
               return makeJsonResponse(fallbackStub);
@@ -498,6 +538,9 @@
             return makeJsonResponse(fallbackStub);
           }
         );
+      }
+      if (proxyUrl) {
+        return fetchViaProxy(proxyUrl, input, init);
       }
       return origFetch(input, init);
     };
@@ -513,6 +556,13 @@
       this.__rpMethod = method;
       this.__rpUrl = url;
       this.__rpHeaders = {};
+      var proxyUrl = toCloudProxyUrl(url);
+      this.__rpProxyUrl = proxyUrl || "";
+      if (proxyUrl) {
+        var openArgs = Array.prototype.slice.call(arguments);
+        openArgs[1] = proxyUrl;
+        return origOpen.apply(this, openArgs);
+      }
       return origOpen.apply(this, arguments);
     };
 
@@ -586,10 +636,11 @@
       };
 
       var method = String(self.__rpMethod || "GET").toUpperCase();
+      var fetchTarget = self.__rpProxyUrl || self.__rpUrl;
       var fetchOpts = {
         method: method,
         headers: self.__rpHeaders || {},
-        credentials: self.withCredentials ? "include" : "omit"
+        credentials: self.__rpProxyUrl ? "same-origin" : (self.withCredentials ? "include" : "omit")
       };
       if (method !== "GET" && method !== "HEAD" && body !== undefined && body !== null) {
         fetchOpts.body = body;
@@ -598,7 +649,7 @@
         fetchOpts.signal = controller.signal;
       }
 
-      origFetch(self.__rpUrl, fetchOpts).then(
+      origFetch(fetchTarget, fetchOpts).then(
         function (resp) {
           if (aborted) return;
           if (!resp || !resp.ok) {

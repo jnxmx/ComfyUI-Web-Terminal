@@ -9,6 +9,7 @@ without needing RunPod-Desktop on the client machine.
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import logging
 import os
@@ -17,6 +18,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+import aiohttp
 from aiohttp import web
 
 try:
@@ -40,11 +42,50 @@ PLUGIN_DIR = Path(__file__).resolve().parent
 WEB_ASSETS_DIR = PLUGIN_DIR / "web_assets"
 MARKER_FILE = PLUGIN_DIR / ".standalone_agent"
 
-GUEST_AUTH_SCRIPT_TAG = b'<script src="/__rp_bridge/guest_auth.js"></script>'
-GUEST_CLEANUP_SCRIPT_TAG = (
-    b'<script>(function(){try{if(window.localStorage.getItem("comfy_api_key")==="rp_guest_offline_key")'
-    b'{window.localStorage.removeItem("comfy_api_key");}}catch(_e){}})();</script>'
+ALLOWED_CLOUD_PROXY_HOSTS = frozenset({"api.comfy.org", "cloud.comfy.org", "platform.comfy.org"})
+_CLOUD_PROXY_SKIP_REQ_HEADERS = frozenset(
+    {
+        "host",
+        "origin",
+        "referer",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "accept-encoding",
+    }
 )
+_CLOUD_PROXY_SKIP_RESP_HEADERS = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "content-encoding",
+        "set-cookie",
+    }
+)
+
+GUEST_AUTH_SCRIPT_TAG = b'<script src="/__rp_bridge/guest_auth.js"></script>'
+LOCAL_BOOTSTRAP_SCRIPT_TAG = (
+    b"<script>window.__rpGuestDisabled=false;window.__rpCloudProxyEnabled=true;</script>"
+)
+PASSTHROUGH_BOOTSTRAP_SCRIPT_TAG = (
+    b'<script>window.__rpGuestDisabled=true;window.__rpCloudProxyEnabled=true;'
+    b'try{if(window.localStorage.getItem("comfy_api_key")==="rp_guest_offline_key")'
+    b'{window.localStorage.removeItem("comfy_api_key");}}catch(_e){}</script>'
+)
+GUEST_CLEANUP_SCRIPT_TAG = PASSTHROUGH_BOOTSTRAP_SCRIPT_TAG
 MODEL_SELECTOR_SCRIPT_TAG = b'<script src="/__rp_bridge/agent_model_selector.js"></script>'
 _HEAD_OPEN_RE = re.compile(rb"(<head\b[^>]*>)", re.IGNORECASE)
 _BODY_CLOSE_RE = re.compile(rb"</body>", re.IGNORECASE)
@@ -77,12 +118,13 @@ def _is_allowed_standalone_request(request: web.Request) -> bool:
 
 def _inject_standalone_html(html_bytes: bytes, *, inject_guest_auth: bool = True) -> bytes:
     out = html_bytes
-    head_tag = GUEST_AUTH_SCRIPT_TAG if inject_guest_auth else GUEST_CLEANUP_SCRIPT_TAG
-    if head_tag not in out:
+    bootstrap_tag = LOCAL_BOOTSTRAP_SCRIPT_TAG if inject_guest_auth else PASSTHROUGH_BOOTSTRAP_SCRIPT_TAG
+    head_block = bootstrap_tag + b"\n" + GUEST_AUTH_SCRIPT_TAG
+    if bootstrap_tag not in out or GUEST_AUTH_SCRIPT_TAG not in out:
         if _HEAD_OPEN_RE.search(out):
-            out = _HEAD_OPEN_RE.sub(rb"\1\n" + head_tag, out, count=1)
+            out = _HEAD_OPEN_RE.sub(rb"\1\n" + head_block, out, count=1)
         else:
-            out = head_tag + b"\n" + out
+            out = head_block + b"\n" + out
 
     if MODEL_SELECTOR_SCRIPT_TAG not in out:
         if _BODY_CLOSE_RE.search(out):
@@ -141,8 +183,8 @@ def create_standalone_html_middleware(passthrough_fn: Optional[Callable[[], bool
         if raw_bytes is None:
             return response
         inject_guest = not bool(passthrough_fn()) if passthrough_fn is not None else True
-        req_head_tag = GUEST_AUTH_SCRIPT_TAG if inject_guest else GUEST_CLEANUP_SCRIPT_TAG
-        if req_head_tag in raw_bytes and MODEL_SELECTOR_SCRIPT_TAG in raw_bytes:
+        req_bootstrap = LOCAL_BOOTSTRAP_SCRIPT_TAG if inject_guest else PASSTHROUGH_BOOTSTRAP_SCRIPT_TAG
+        if req_bootstrap in raw_bytes and GUEST_AUTH_SCRIPT_TAG in raw_bytes and MODEL_SELECTOR_SCRIPT_TAG in raw_bytes:
             return response
 
         patched = _inject_standalone_html(raw_bytes, inject_guest_auth=inject_guest)
@@ -280,8 +322,78 @@ def setup(
 
         return _serve_asset
 
+    async def handle_cloud_proxy(request: web.Request) -> web.Response:
+        if not _is_allowed_standalone_request(request):
+            return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+        if request.method == "OPTIONS":
+            return web.Response(status=204)
+        host = str(request.match_info.get("host") or "").strip().lower()
+        if host not in ALLOWED_CLOUD_PROXY_HOSTS:
+            return web.json_response({"ok": False, "error": "Host not allowed"}, status=403)
+        rel_path = str(request.match_info.get("path") or "").lstrip("/")
+        raw_path_only = str(getattr(request, "raw_path", "") or "").split("?", 1)[0].lower()
+        if (
+            "\\" in rel_path
+            or "\r" in rel_path
+            or "\n" in rel_path
+            or "@" in rel_path
+            or any(seg == ".." for seg in rel_path.split("/"))
+            or "%2e%2e" in raw_path_only
+            or "%5c" in raw_path_only
+            or ".." in raw_path_only.split("/")
+        ):
+            return web.json_response({"ok": False, "error": "Invalid path"}, status=400)
+
+        upstream_url = f"https://{host}/{rel_path}" if rel_path else f"https://{host}/"
+        if request.query_string:
+            upstream_url = f"{upstream_url}?{request.query_string}"
+
+        fwd_headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k.lower() not in _CLOUD_PROXY_SKIP_REQ_HEADERS
+        }
+        req_body: Optional[bytes] = None
+        if request.method not in ("GET", "HEAD"):
+            raw_body = await request.read()
+            if raw_body:
+                req_body = raw_body
+
+        timeout = aiohttp.ClientTimeout(total=30, connect=10)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.request(
+                    request.method,
+                    upstream_url,
+                    headers=fwd_headers,
+                    data=req_body,
+                    allow_redirects=False,
+                ) as upstream_resp:
+                    resp_body = await upstream_resp.read()
+                    resp_headers = {
+                        k: v
+                        for k, v in upstream_resp.headers.items()
+                        if k.lower() not in _CLOUD_PROXY_SKIP_RESP_HEADERS
+                    }
+                    if not any(k.lower() == "cache-control" for k in resp_headers):
+                        resp_headers["Cache-Control"] = "no-store"
+                    return web.Response(
+                        body=resp_body,
+                        status=upstream_resp.status,
+                        reason=upstream_resp.reason,
+                        headers=resp_headers,
+                    )
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            logger.warning("Comfy Cloud proxy request failed (%s %s): %s", request.method, host, exc)
+            return web.json_response(
+                {"ok": False, "error": "Upstream Comfy Cloud request failed"},
+                status=502,
+            )
+
     _safe_add_route(app, "GET", "/__rp_bridge/llm/providers", handle_providers)
     _safe_add_route(app, "POST", "/__rp_bridge/llm/select", handle_select)
+    _safe_add_route(app, "*", "/__rp_bridge/cloud_proxy/{host}/{path:.*}", handle_cloud_proxy)
+    _safe_add_route(app, "*", "/__rp_bridge/cloud_proxy/{host}", handle_cloud_proxy)
     _safe_add_route(app, "GET", "/__rp_bridge/guest_auth.js", _make_asset_handler("guest_auth.js"))
     _safe_add_route(app, "GET", "/__rp_bridge/agent_model_selector.js", _make_asset_handler("agent_model_selector.js"))
 

@@ -127,11 +127,14 @@ function makeHarness(options = {}) {
     }
   };
 
+  const originStr = options.origin || "http://100.79.42.120:8188";
+  const parsedOrigin = new URL(originStr);
   const windowObj = {
-    location: { origin: options.origin || "http://100.79.42.120:8188" },
+    location: { origin: parsedOrigin.origin, hostname: parsedOrigin.hostname },
     localStorage,
     XMLHttpRequest: MockXMLHttpRequest,
     __rpGuestDisabled: Boolean(options.disabled),
+    __rpCloudProxyEnabled: options.cloudProxyEnabled === true,
     fetch: (input, init) => {
       const url = typeof input === "string" ? input : input && input.url;
       origFetchCalls.push({ url, init });
@@ -339,12 +342,74 @@ async function testDisabledModeNeverStubsOrFallsBack() {
   assert.strictEqual(h.origSendCalls.length, 1);
 }
 
+async function testNativePassthroughCloudProxyOnRemoteOrigin() {
+  // Remote origin with passthrough + proxy enabled: NO guest key seeded, real responses (including 401), proxied URLs
+  const hRemote = makeHarness({
+    origin: "http://100.79.42.120:8188",
+    disabled: true,
+    cloudProxyEnabled: true,
+    fetchHandler: async (url, init, MockResponse) => {
+      if (String(url).includes("/api/global-settings/")) {
+        return new MockResponse(JSON.stringify({ error: "unauthorized" }), { status: 401, statusText: "Unauthorized" });
+      }
+      return new MockResponse(JSON.stringify({ ok: true, proxied: url, cred: init && init.credentials }), { status: 200 });
+    }
+  });
+  assert.strictEqual(hRemote.store.comfy_api_key, undefined, "must not seed guest key when __rpGuestDisabled is true");
+
+  const rConsent = await hRemote.window.fetch(
+    "https://api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted",
+    { headers: { Authorization: "Bearer real-jwt" } }
+  );
+  assert.strictEqual(rConsent.status, 401, "must return real upstream 401 with zero fake stub");
+  assert.strictEqual(
+    hRemote.origFetchCalls[0].url,
+    "/__rp_bridge/cloud_proxy/api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted"
+  );
+  assert.strictEqual(hRemote.origFetchCalls[0].init.credentials, "same-origin");
+
+  const xWs = await hRemote.runXhr("GET", "https://cloud.comfy.org/api/workspaces/current");
+  assert.strictEqual(xWs.status, 200);
+  assert.strictEqual(hRemote.origSendCalls.length, 1);
+  assert.strictEqual(
+    hRemote.origSendCalls[0].url,
+    "/__rp_bridge/cloud_proxy/cloud.comfy.org/api/workspaces/current"
+  );
+
+  // Loopback origin must NOT rewrite URLs
+  const hLoopback = makeHarness({
+    origin: "http://127.0.0.1:8188",
+    disabled: true,
+    cloudProxyEnabled: true,
+    fetchHandler: async (_url, _init, MockResponse) => new MockResponse("{}", { status: 200 })
+  });
+  await hLoopback.window.fetch("https://api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted");
+  assert.strictEqual(
+    hLoopback.origFetchCalls[0].url,
+    "https://api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted"
+  );
+
+  // Unset __rpCloudProxyEnabled (RunPod mode) must NOT rewrite URLs
+  const hRunpod = makeHarness({
+    origin: "http://100.79.42.120:8188",
+    disabled: true,
+    cloudProxyEnabled: false,
+    fetchHandler: async (_url, _init, MockResponse) => new MockResponse("{}", { status: 200 })
+  });
+  await hRunpod.window.fetch("https://api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted");
+  assert.strictEqual(
+    hRunpod.origFetchCalls[0].url,
+    "https://api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted"
+  );
+}
+
 (async () => {
   await testGuestModeStubsFetchAndXhr();
   await testRealApiKeyXhrFallbackOnCorsNetworkAndHttpErrors();
   await testRealApiKeyPassesThrough200AndStubsConsentAndBypassesNonCloud();
   await testDisabledModeNeverStubsOrFallsBack();
-  console.log("test_guest_auth.js: all 4 test groups passed");
+  await testNativePassthroughCloudProxyOnRemoteOrigin();
+  console.log("test_guest_auth.js: all 5 test groups passed");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

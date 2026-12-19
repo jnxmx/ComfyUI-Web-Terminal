@@ -251,14 +251,16 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
 
                     async with TestClient(TestServer(app)) as client:
                         # 1. HTML injection on FileResponse in default comfy_cloud passthrough=True:
-                        #    injects cleanup snippet + agent_model_selector.js, NOT guest_auth.js
+                        #    injects passthrough bootstrap + guest_auth.js (for CORS proxy) + agent_model_selector.js
                         r_html = await client.get("/")
                         self.assertEqual(r_html.status, 200)
                         html_txt = await r_html.text()
-                        self.assertNotIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_txt)
+                        self.assertIn("window.__rpGuestDisabled=true;window.__rpCloudProxyEnabled=true;", html_txt)
+                        self.assertIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_txt)
                         self.assertIn("rp_guest_offline_key", html_txt)
                         self.assertIn('<script src="/__rp_bridge/agent_model_selector.js"></script>', html_txt)
-                        self.assertLess(html_txt.index("rp_guest_offline_key"), html_txt.index("</head>"))
+                        self.assertLess(html_txt.index("__rpGuestDisabled=true"), html_txt.index("guest_auth.js"))
+                        self.assertLess(html_txt.index("guest_auth.js"), html_txt.index("</head>"))
                         self.assertLess(html_txt.index("agent_model_selector.js"), html_txt.index("</body>"))
 
                         # 2. Static JS assets served
@@ -267,7 +269,7 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(r_js.status, 200)
                             self.assertIn("javascript", r_js.headers.get("Content-Type", ""))
 
-                        # 3. Providers & select toggle passthrough; local backend injects guest_auth.js
+                        # 3. Providers & select toggle passthrough; local backend injects local bootstrap + guest_auth.js
                         r_prov = await client.get("/__rp_bridge/llm/providers")
                         self.assertEqual(r_prov.status, 200)
                         self.assertTrue((await r_prov.json())["ok"])
@@ -282,7 +284,9 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
                         r_html_local = await client.get("/")
                         self.assertEqual(r_html_local.status, 200)
                         html_local = await r_html_local.text()
+                        self.assertIn("window.__rpGuestDisabled=false;window.__rpCloudProxyEnabled=true;", html_local)
                         self.assertIn('<script src="/__rp_bridge/guest_auth.js"></script>', html_local)
+                        self.assertLess(html_local.index("__rpGuestDisabled=false"), html_local.index("guest_auth.js"))
                         self.assertLess(html_local.index("guest_auth.js"), html_local.index("</head>"))
 
                         r_sel_cloud = await client.post(
@@ -1025,6 +1029,113 @@ while True:
         self.assertIn("UNIVERSAL_EFFORT_TIERS", js_src)
         self.assertNotIn("OPENAI_EFFORT_PROVIDERS", js_src)
         self.assertIn("rp-ctl-tier", js_src)
+
+    async def test_standalone_cloud_proxy_allowlist_and_forwarding(self) -> None:
+        standalone_mod = sys.modules["web_terminal_pkg.standalone_agent"]
+        router_mod = sys.modules["web_terminal_pkg.llm_providers.router"]
+        tunnel_mod = sys.modules["web_terminal_pkg.pod_agent_tunnel"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "cfg.json"
+            router = router_mod.LLMRouter(config_path=cfg_path)
+            app = web.Application()
+            mgr = tunnel_mod.PodAgentTunnelManager(
+                agent_dir=Path(tmp) / "agent",
+                cert_dir=Path(tmp) / "certs",
+                local_port=8188,
+            )
+            standalone_mod.setup(app, mgr, router=router, enabled=True)
+
+            captured: list[dict] = []
+
+            class _FakeUpstreamResp:
+                status = 200
+                reason = "OK"
+                headers = {"Content-Type": "application/json", "Content-Encoding": "gzip", "X-Upstream": "ok"}
+
+                async def read(self) -> bytes:
+                    return b'{"key":"Comfy.AgentPanel.ConsentAccepted","value":true}'
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_a):
+                    return False
+
+            class _FakeProxySession:
+                def __init__(self, **_kw) -> None:
+                    pass
+
+                def request(self, method: str, url: str, headers=None, data=None, allow_redirects=True):
+                    captured.append(
+                        {
+                            "method": method,
+                            "url": url,
+                            "headers": dict(headers or {}),
+                            "data": data,
+                            "allow_redirects": allow_redirects,
+                        }
+                    )
+                    return _FakeUpstreamResp()
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *_a):
+                    return False
+
+            async with TestClient(TestServer(app)) as client:
+                # 1. Disallowed host -> 403
+                r_bad_host = await client.get("/__rp_bridge/cloud_proxy/evil.com/api/user")
+                self.assertEqual(r_bad_host.status, 403)
+
+                # 2. Path traversal / forbidden chars -> 400 (raw wire %2e%2e bypasses yarl client normalization)
+                r_at = await client.get("/__rp_bridge/cloud_proxy/api.comfy.org/api/@bad")
+                self.assertEqual(r_at.status, 400)
+                reader, writer = await asyncio.open_connection(client.server.host, client.server.port)
+                writer.write(
+                    b"GET /__rp_bridge/cloud_proxy/api.comfy.org/api/%2e%2e/secret HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\nConnection: close\r\n\r\n"
+                )
+                await writer.drain()
+                raw_resp = await reader.read(4096)
+                writer.close()
+                await writer.wait_closed()
+                self.assertTrue(raw_resp.startswith(b"HTTP/1.1 400 "), raw_resp[:80])
+
+                # 3. Forwarded header -> 403
+                r_fwd = await client.get(
+                    "/__rp_bridge/cloud_proxy/api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted",
+                    headers={"X-Forwarded-For": "203.0.113.10"},
+                )
+                self.assertEqual(r_fwd.status, 403)
+
+                # 4. Allowed host forwards auth headers without Origin/Host, allow_redirects=False
+                with mock.patch.object(standalone_mod.aiohttp, "ClientSession", _FakeProxySession):
+                    r_ok = await client.get(
+                        "/__rp_bridge/cloud_proxy/api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted?foo=1",
+                        headers={
+                            "Authorization": "Bearer real-jwt",
+                            "X-API-KEY": "comfyui-real-key",
+                            "Origin": "http://100.79.42.120:8188",
+                        },
+                    )
+                self.assertEqual(r_ok.status, 200)
+                self.assertEqual((await r_ok.json())["value"], True)
+                self.assertEqual(r_ok.headers.get("X-Upstream"), "ok")
+                self.assertIsNone(r_ok.headers.get("Content-Encoding"))
+                self.assertEqual(len(captured), 1)
+                req = captured[0]
+                self.assertEqual(
+                    req["url"],
+                    "https://api.comfy.org/api/global-settings/Comfy.AgentPanel.ConsentAccepted?foo=1",
+                )
+                self.assertFalse(req["allow_redirects"])
+                lower_hdrs = {k.lower(): v for k, v in req["headers"].items()}
+                self.assertEqual(lower_hdrs.get("authorization"), "Bearer real-jwt")
+                self.assertEqual(lower_hdrs.get("x-api-key"), "comfyui-real-key")
+                self.assertNotIn("origin", lower_hdrs)
+                self.assertNotIn("host", lower_hdrs)
 
 
 if __name__ == "__main__":

@@ -289,14 +289,20 @@
         }
       } catch (_e) {}
     } else {
+      window.__rpGuestDisabled = false;
+      if (!hasRealCloudKey) {
+        try {
+          var curKey = window.localStorage.getItem("comfy_api_key");
+          if (!curKey || curKey === "null" || curKey === "undefined") {
+            window.localStorage.setItem("comfy_api_key", "rp_guest_offline_key");
+          }
+        } catch (_e) {}
+      }
       ensureGuestAuthScript();
     }
-    var needsReload =
-      Boolean(prevProviderId && ((prevProviderId === "comfy_cloud") !== (providerId === "comfy_cloud"))) &&
-      (
-        (providerId !== "comfy_cloud" && !hasRealCloudKey && !hadGuestInstalled) ||
-        (providerId === "comfy_cloud" && hadGuestInstalled)
-      );
+    var needsReload = Boolean(
+      prevProviderId && ((prevProviderId === "comfy_cloud") !== (providerId === "comfy_cloud"))
+    );
     var payload = {
       provider: providerId,
       model: modelId || "",
