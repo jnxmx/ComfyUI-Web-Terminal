@@ -414,8 +414,22 @@ async def stream_opencode_turn(
     direct_target: Optional[dict[str, Any]] = None
     selected_model = model.strip() if isinstance(model, str) else ""
 
-    if selected_model and not reasoning:
-        direct_target = _resolve_direct_openai_target(selected_model)
+    if selected_model:
+        cfg_pair = _load_opencode_config()
+        if reasoning:
+            base = selected_model
+            for suffix in ("-low", "-medium", "-high", "-xhigh"):
+                if base.endswith(suffix):
+                    base = base[: -len(suffix)]
+                    break
+            variant_candidate = f"{base}-{reasoning}"
+            if variant_candidate != selected_model:
+                variant_target = _resolve_direct_openai_target(variant_candidate, config_override=cfg_pair)
+                if variant_target is not None:
+                    selected_model = variant_candidate
+                    direct_target = variant_target
+        if direct_target is None:
+            direct_target = _resolve_direct_openai_target(selected_model, config_override=cfg_pair)
 
     if direct_target is None:
         exe = resolve_opencode_bin()

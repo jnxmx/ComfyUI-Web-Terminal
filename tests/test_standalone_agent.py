@@ -807,6 +807,70 @@ while True:
                 fb = [c async for c in agy_mod.stream_agy_turn(body1, model="gemini-4-hydrogen-low")]
             self.assertEqual(fb, ["PRINT_FALLBACK_OK"])
 
+    async def test_opencode_reasoning_effort_fast_direct_and_none(self) -> None:
+        cfg_mod = sys.modules["web_terminal_pkg.config"]
+        lo_mod = sys.modules["web_terminal_pkg.llm_providers.local_openai"]
+        oc_mod = sys.modules["web_terminal_pkg.llm_providers.opencode_cli"]
+
+        # 1. config.sanitize_agent_llm accepts "", "none", "low", "medium", "high", "xhigh"
+        for val in ("", "none", "low", "medium", "high", "xhigh"):
+            self.assertEqual(
+                cfg_mod.sanitize_agent_llm({"provider": "opencode", "model": "japan/qwen4", "reasoning": val})["reasoning"],
+                val,
+            )
+        self.assertEqual(
+            cfg_mod.sanitize_agent_llm({"provider": "opencode", "model": "japan/qwen4", "reasoning": "turbo"})["reasoning"],
+            "",
+        )
+
+        # 2. _anthropic_to_chat_completions sets reasoning_effort for none..xhigh and omits for ""
+        sample_body = {"messages": [{"role": "user", "content": "hi"}]}
+        self.assertNotIn("reasoning_effort", lo_mod._anthropic_to_chat_completions(sample_body, "m", reasoning=""))
+        for val in ("none", "low", "medium", "high", "xhigh"):
+            p = lo_mod._anthropic_to_chat_completions(sample_body, "m", reasoning=val)
+            self.assertEqual(p.get("reasoning_effort"), val)
+
+        # 3. stream_opencode_turn resolves direct OpenAI target without spawning list_opencode_models
+        fake_cfg = {
+            "providers": {
+                "japan": {
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "k"},
+                    "models": {"qwen4": {"modelID": "qwen4-id"}},
+                }
+            }
+        }
+        seen_calls: list[tuple[str, str, dict]] = []
+
+        async def _fake_direct(body, target, *, selected_model, reasoning=""):
+            payload = lo_mod._anthropic_to_chat_completions(body, target["model"], reasoning=reasoning)
+            seen_calls.append((selected_model, reasoning, payload))
+            yield "OK"
+
+        with (
+            mock.patch.object(oc_mod, "_load_opencode_config", return_value=(fake_cfg, Path("/tmp"))),
+            mock.patch.object(oc_mod, "list_opencode_models", side_effect=AssertionError("should not spawn CLI")),
+            mock.patch.object(oc_mod, "_stream_direct_openai_turn", side_effect=_fake_direct),
+        ):
+            for level in ("low", "none", ""):
+                out = [c async for c in oc_mod.stream_opencode_turn(sample_body, model="japan/qwen4", reasoning=level)]
+                self.assertEqual(out, ["OK"])
+
+        self.assertEqual(len(seen_calls), 3)
+        self.assertEqual(seen_calls[0][1], "low")
+        self.assertEqual(seen_calls[0][2].get("reasoning_effort"), "low")
+        self.assertEqual(seen_calls[1][1], "none")
+        self.assertEqual(seen_calls[1][2].get("reasoning_effort"), "none")
+        self.assertEqual(seen_calls[2][1], "")
+        self.assertNotIn("reasoning_effort", seen_calls[2][2])
+
+        # 4. JS selector exposes Off ("none") and includes opencode in effort providers
+        js_src = (REPO_ROOT / "web_assets" / "agent_model_selector.js").read_text(encoding="utf-8")
+        self.assertIn('none: "Off"', js_src)
+        self.assertIn("OPENAI_EFFORT_PROVIDERS", js_src)
+        self.assertIn("opencode: true", js_src)
+        self.assertIn('["", "none", "low", "medium", "high", "xhigh"]', js_src)
+
 
 if __name__ == "__main__":
     unittest.main()

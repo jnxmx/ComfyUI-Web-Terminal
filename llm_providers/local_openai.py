@@ -207,7 +207,7 @@ def _anthropic_to_chat_completions(
         "messages": oai_messages,
         "stream": True,
     }
-    if reasoning in ("low", "medium", "high", "xhigh"):
+    if reasoning in ("none", "low", "medium", "high", "xhigh"):
         payload["reasoning_effort"] = reasoning
     if body.get("max_tokens"):
         payload["max_tokens"] = int(body["max_tokens"])

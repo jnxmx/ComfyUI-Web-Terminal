@@ -20,6 +20,7 @@
   var TIER_ORDER = ["low", "medium", "high", "xhigh"];
   var TIER_LABELS = {
     "": "Auto",
+    none: "Off",
     low: "Low",
     medium: "Medium",
     high: "High",
@@ -33,7 +34,8 @@
     opencode: "OpenCode",
     local_openai: "Local"
   };
-  var ALL_EFFORT_PROVIDERS = { codex: true, claude: true, local_openai: true };
+  var ALL_EFFORT_PROVIDERS = { codex: true, claude: true, opencode: true, local_openai: true };
+  var OPENAI_EFFORT_PROVIDERS = { opencode: true, local_openai: true };
 
   var providersState = {
     selected: { provider: "codex", model: "", reasoning: "" },
@@ -215,6 +217,9 @@
         if (group.tiers.indexOf(TIER_ORDER[i]) !== -1) sorted.push(TIER_ORDER[i]);
       }
       return sorted;
+    }
+    if (OPENAI_EFFORT_PROVIDERS[prov.id]) {
+      return ["", "none", "low", "medium", "high", "xhigh"];
     }
     if (ALL_EFFORT_PROVIDERS[prov.id]) {
       return ["", "low", "medium", "high", "xhigh"];
@@ -454,13 +459,11 @@
             onSelect: function () {
               var targetRaw = g.defaultRawId;
               var nextReasoning = selReasoning;
-              if (g.tiers.length > 0) {
-                if (nextReasoning && g.rawByTier[nextReasoning]) {
-                  targetRaw = g.rawByTier[nextReasoning];
-                } else if (nextReasoning && g.tiers.indexOf(nextReasoning) === -1) {
-                  nextReasoning = "";
-                }
-              } else if (!ALL_EFFORT_PROVIDERS[selProvId]) {
+              var targetTiers = availableReasoningFor(curProv, g);
+              if (g.tiers.length > 0 && nextReasoning && g.rawByTier[nextReasoning]) {
+                targetRaw = g.rawByTier[nextReasoning];
+              }
+              if (targetTiers.indexOf(nextReasoning) === -1) {
                 nextReasoning = "";
               }
               selectAll(selProvId, targetRaw, nextReasoning, false);
