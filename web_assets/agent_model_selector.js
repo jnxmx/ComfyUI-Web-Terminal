@@ -34,8 +34,8 @@
     opencode: "OpenCode",
     local_openai: "Local"
   };
+  var UNIVERSAL_EFFORT_TIERS = ["", "none", "low", "medium", "high", "xhigh"];
   var ALL_EFFORT_PROVIDERS = { codex: true, claude: true, opencode: true, local_openai: true };
-  var OPENAI_EFFORT_PROVIDERS = { opencode: true, local_openai: true };
 
   var providersState = {
     selected: { provider: "codex", model: "", reasoning: "" },
@@ -49,11 +49,12 @@
     var st = document.createElement("style");
     st.id = STYLE_ID;
     st.textContent =
-      "#" + BTN_ID + " { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--descrip-text, #a1a1aa); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; line-height: 1; white-space: nowrap; max-width: 175px; min-width: 0; flex-shrink: 1; transition: background 0.14s, color 0.14s; }" +
+      "#" + BTN_ID + " { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid transparent; background: transparent; color: var(--descrip-text, #a1a1aa); font-family: inherit; font-size: 12px; font-weight: 500; cursor: pointer; line-height: 1; white-space: nowrap; max-width: 215px; min-width: 0; flex-shrink: 1; transition: background 0.14s, color 0.14s; }" +
       "#" + BTN_ID + ":hover, #" + BTN_ID + ".open { background: rgba(255,255,255,0.08); color: var(--fg-color, #f4f4f5); }" +
       ".rp-ctl-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-flex; align-items: center; gap: 4px; min-width: 0; }" +
       ".rp-ctl-sep-txt { opacity: 0.45; flex-shrink: 0; }" +
       ".rp-ctl-sub-txt { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #a1a1aa; font-weight: 400; }" +
+      ".rp-ctl-tier { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,0.09); color: #d4d4d8; flex-shrink: 0; line-height: 1.3; }" +
       ".rp-ctl-chev { width: 14px; height: 14px; opacity: 0.7; flex-shrink: 0; transition: transform 0.14s; }" +
       "#" + BTN_ID + ".open .rp-ctl-chev { transform: rotate(180deg); opacity: 0.95; }" +
       "#" + POP_ID + " { position: fixed; width: 268px; max-width: calc(100vw - 16px); overflow-y: auto; padding: 8px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.12); background: var(--comfy-menu-bg, #1c1d22); box-shadow: 0 12px 32px rgba(0,0,0,0.62); z-index: 999999; color: var(--fg-color, #e4e4e7); font-family: inherit; font-size: 12px; box-sizing: border-box; }" +
@@ -218,11 +219,8 @@
       }
       return sorted;
     }
-    if (OPENAI_EFFORT_PROVIDERS[prov.id]) {
-      return ["", "none", "low", "medium", "high", "xhigh"];
-    }
     if (ALL_EFFORT_PROVIDERS[prov.id]) {
-      return ["", "low", "medium", "high", "xhigh"];
+      return UNIVERSAL_EFFORT_TIERS.slice();
     }
     return [""];
   }
@@ -427,7 +425,14 @@
           active: p.id === selProvId,
           onSelect: function () {
             var keepOpen = p.id !== "comfy_cloud" && pGroups.length > 0;
-            selectAll(p.id, firstModel, "", keepOpen);
+            var firstGroup = pGroups.length ? pGroups[0] : null;
+            var targetTiers = availableReasoningFor(p, firstGroup);
+            var nextReasoning = targetTiers.indexOf(selReasoning) !== -1 ? selReasoning : "";
+            var targetModel = firstModel;
+            if (nextReasoning && firstGroup && firstGroup.rawByTier && firstGroup.rawByTier[nextReasoning]) {
+              targetModel = firstGroup.rawByTier[nextReasoning];
+            }
+            selectAll(p.id, targetModel, nextReasoning, keepOpen);
           }
         });
       });
@@ -683,6 +688,12 @@
     }
     btn.title = fullTitle;
     btn.appendChild(textWrap);
+    if (selProvId !== "comfy_cloud" && selReasoning && TIER_LABELS[selReasoning]) {
+      var tierBadge = document.createElement("span");
+      tierBadge.className = "rp-ctl-tier";
+      tierBadge.textContent = TIER_LABELS[selReasoning];
+      btn.appendChild(tierBadge);
+    }
     btn.appendChild(makeChevronSvg());
 
     if (menuOpen && btn.isConnected) {

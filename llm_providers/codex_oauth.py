@@ -15,6 +15,7 @@ from typing import Any, AsyncIterator, Optional
 import aiohttp
 
 from .anthropic_sse import AnthropicStreamEmitter, extract_system_text
+from .local_openai import is_reasoning_param_error
 
 OPENAI_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 OPENAI_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -340,7 +341,7 @@ def _anthropic_to_responses_payload(
         "stream": True,
         "store": False,
     }
-    if reasoning in ("low", "medium", "high", "xhigh"):
+    if reasoning in ("none", "low", "medium", "high", "xhigh"):
         payload["reasoning"] = {"effort": reasoning}
     if tools:
         payload["tools"] = tools
@@ -438,20 +439,31 @@ async def stream_codex_turn(
         if account_id:
             headers["ChatGPT-Account-ID"] = account_id
 
-        async with session.post(CODEX_RESPONSES_URL, headers=headers, json=payload) as resp:
-            if resp.status >= 400:
-                err_txt = await resp.text()
-                raise RuntimeError(f"Codex API error ({resp.status}): {err_txt[:400]}")
+        req_payload = payload
+        for attempt in range(2):
+            async with session.post(CODEX_RESPONSES_URL, headers=headers, json=req_payload) as resp:
+                if resp.status >= 400:
+                    err_txt = await resp.text()
+                    if (
+                        attempt == 0
+                        and resp.status in (400, 422)
+                        and "reasoning" in req_payload
+                        and is_reasoning_param_error(err_txt)
+                    ):
+                        req_payload = {k: v for k, v in req_payload.items() if k != "reasoning"}
+                        continue
+                    raise RuntimeError(f"Codex API error ({resp.status}): {err_txt[:400]}")
 
-            async def _line_iter() -> AsyncIterator[bytes]:
-                buf = b""
-                async for chunk in resp.content.iter_any():
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        yield line + b"\n"
-                if buf:
-                    yield buf
+                async def _line_iter() -> AsyncIterator[bytes]:
+                    buf = b""
+                    async for chunk in resp.content.iter_any():
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            yield line + b"\n"
+                    if buf:
+                        yield buf
 
-            async for sse_chunk in translate_codex_sse_lines(_line_iter(), model=resolved_model):
-                yield sse_chunk
+                async for sse_chunk in translate_codex_sse_lines(_line_iter(), model=resolved_model):
+                    yield sse_chunk
+                return

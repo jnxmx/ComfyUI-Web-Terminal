@@ -56,6 +56,60 @@ def probe_claude_readiness() -> dict[str, Any]:
     }
 
 
+def _claude_effort_value(reasoning: str) -> str:
+    """Map universal reasoning effort to Claude CLI --effort values."""
+    val = (reasoning or "").strip().lower()
+    if val in ("low", "medium", "high"):
+        return val
+    if val == "xhigh":
+        return "max"
+    return ""
+
+
+async def _run_claude_once(
+    args: list[str],
+    cwd: Path,
+    env: dict[str, str],
+) -> tuple[int, list[str], str]:
+    """Run Claude CLI once and return (returncode, text_chunks, stderr_text)."""
+    proc = await asyncio.create_subprocess_exec(
+        *args,
+        cwd=str(cwd),
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    text_chunks: list[str] = []
+    assert proc.stdout is not None
+    try:
+        while True:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                break
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            etype = ev.get("type")
+            if etype == "assistant" and isinstance(ev.get("message"), dict):
+                for blk in ev["message"].get("content") or []:
+                    if isinstance(blk, dict) and blk.get("type") == "text":
+                        text_chunks.append(str(blk.get("text") or ""))
+            elif etype == "result" and isinstance(ev.get("result"), str) and not text_chunks:
+                text_chunks.append(ev["result"])
+        stderr_bytes = await proc.stderr.read() if proc.stderr else b""
+        await proc.wait()
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        await proc.wait()
+        raise
+    return int(proc.returncode or 0), text_chunks, stderr_bytes.decode("utf-8", errors="replace").strip()
+
+
 async def stream_claude_turn(
     body: dict[str, Any],
     *,
@@ -79,7 +133,7 @@ async def stream_claude_turn(
             can_read_staged_files=False,
             max_chars=120_000,
         )
-        args = [
+        base_args = [
             exe,
             "-p",
             prompt,
@@ -91,46 +145,22 @@ async def stream_claude_turn(
             "--model",
             selected_model,
         ]
-        proc = await asyncio.create_subprocess_exec(
-            *args,
-            cwd=str(tmp_dir),
-            env=build_clean_subprocess_env(),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        text_chunks: list[str] = []
-        assert proc.stdout is not None
-        try:
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except Exception:
-                    continue
-                etype = ev.get("type")
-                if etype == "assistant" and isinstance(ev.get("message"), dict):
-                    for blk in ev["message"].get("content") or []:
-                        if isinstance(blk, dict) and blk.get("type") == "text":
-                            text_chunks.append(str(blk.get("text") or ""))
-                elif etype == "result" and isinstance(ev.get("result"), str) and not text_chunks:
-                    text_chunks.append(ev["result"])
-            stderr_bytes = await proc.stderr.read() if proc.stderr else b""
-            await proc.wait()
-        except asyncio.CancelledError:
-            with contextlib.suppress(ProcessLookupError):
-                proc.kill()
-            await proc.wait()
-            raise
+        effort_val = _claude_effort_value(reasoning)
+        args = [*base_args, "--effort", effort_val] if effort_val else list(base_args)
+        cli_env = build_clean_subprocess_env()
+        rc, text_chunks, err_text = await _run_claude_once(args, tmp_dir, cli_env)
+        low_err = err_text.lower()
+        if (
+            effort_val
+            and rc != 0
+            and not text_chunks
+            and ("effort" in low_err or "unknown option" in low_err or "unrecognized" in low_err)
+        ):
+            rc, text_chunks, err_text = await _run_claude_once(base_args, tmp_dir, cli_env)
 
     full_text = "".join(text_chunks).strip()
-    if proc.returncode != 0 and not full_text:
-        err_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"claude exited with {proc.returncode}: {err_text[:300]}")
+    if rc != 0 and not full_text:
+        raise RuntimeError(f"claude exited with {rc}: {err_text[:300]}")
 
     for block in parse_cli_tool_calls(full_text):
         if block["type"] == "tool_use":

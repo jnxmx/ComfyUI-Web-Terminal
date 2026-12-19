@@ -15,6 +15,28 @@ OLLAMA_BASE = "http://127.0.0.1:11434"
 LMSTUDIO_BASE = "http://127.0.0.1:1234"
 
 
+def is_reasoning_param_error(err_text: str) -> bool:
+    """Return True when an upstream error indicates a reasoning/effort parameter was rejected."""
+    low = (err_text or "").lower()
+    if "reasoning" not in low and "effort" not in low:
+        return False
+    return any(
+        tok in low
+        for tok in (
+            "unsupported",
+            "unknown",
+            "unrecognized",
+            "invalid",
+            "not allowed",
+            "not permitted",
+            "extra_forbidden",
+            "extra inputs",
+            "does not support",
+            "unexpected",
+        )
+    )
+
+
 def _http_get_json_sync(url: str, timeout: float = 1.2) -> Optional[dict[str, Any]]:
     try:
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
@@ -303,20 +325,32 @@ async def stream_local_openai_turn(
 
     payload = _anthropic_to_chat_completions(body, model_name, reasoning=reasoning)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=180)) as session:
-        async with session.post(f"{base_url}/v1/chat/completions", json=payload) as resp:
-            if resp.status >= 400:
-                err_txt = await resp.text()
-                raise RuntimeError(f"Local model error ({resp.status}): {err_txt[:300]}")
+        url = f"{base_url}/v1/chat/completions"
+        req_payload = payload
+        for attempt in range(2):
+            async with session.post(url, json=req_payload) as resp:
+                if resp.status >= 400:
+                    err_txt = await resp.text()
+                    if (
+                        attempt == 0
+                        and resp.status in (400, 422)
+                        and "reasoning_effort" in req_payload
+                        and is_reasoning_param_error(err_txt)
+                    ):
+                        req_payload = {k: v for k, v in req_payload.items() if k != "reasoning_effort"}
+                        continue
+                    raise RuntimeError(f"Local model error ({resp.status}): {err_txt[:300]}")
 
-            async def _line_iter() -> AsyncIterator[bytes]:
-                buf = b""
-                async for chunk in resp.content.iter_any():
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        yield line + b"\n"
-                if buf:
-                    yield buf
+                async def _line_iter() -> AsyncIterator[bytes]:
+                    buf = b""
+                    async for chunk in resp.content.iter_any():
+                        buf += chunk
+                        while b"\n" in buf:
+                            line, buf = buf.split(b"\n", 1)
+                            yield line + b"\n"
+                    if buf:
+                        yield buf
 
-            async for sse_chunk in translate_openai_sse_lines(_line_iter(), model=model or model_name):
-                yield sse_chunk
+                async for sse_chunk in translate_openai_sse_lines(_line_iter(), model=model or model_name):
+                    yield sse_chunk
+                return

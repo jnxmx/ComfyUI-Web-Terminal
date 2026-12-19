@@ -36,6 +36,8 @@ def _load_package():
         "llm_providers",
         "llm_providers.agy_cli",
         "llm_providers.anthropic_sse",
+        "llm_providers.claude_cli",
+        "llm_providers.codex_oauth",
         "llm_providers.local_openai",
         "llm_providers.opencode_cli",
         "llm_providers.router",
@@ -864,12 +866,165 @@ while True:
         self.assertEqual(seen_calls[2][1], "")
         self.assertNotIn("reasoning_effort", seen_calls[2][2])
 
-        # 4. JS selector exposes Off ("none") and includes opencode in effort providers
+        # 4. JS selector exposes Off ("none") via unified UNIVERSAL_EFFORT_TIERS
         js_src = (REPO_ROOT / "web_assets" / "agent_model_selector.js").read_text(encoding="utf-8")
         self.assertIn('none: "Off"', js_src)
-        self.assertIn("OPENAI_EFFORT_PROVIDERS", js_src)
+        self.assertIn("UNIVERSAL_EFFORT_TIERS", js_src)
+        self.assertNotIn("OPENAI_EFFORT_PROVIDERS", js_src)
         self.assertIn("opencode: true", js_src)
         self.assertIn('["", "none", "low", "medium", "high", "xhigh"]', js_src)
+
+    async def test_universal_reasoning_effort_fallbacks_and_selector(self) -> None:
+        lo_mod = sys.modules["web_terminal_pkg.llm_providers.local_openai"]
+        oc_mod = sys.modules["web_terminal_pkg.llm_providers.opencode_cli"]
+        codex_mod = sys.modules["web_terminal_pkg.llm_providers.codex_oauth"]
+        claude_mod = sys.modules["web_terminal_pkg.llm_providers.claude_cli"]
+
+        # 1. is_reasoning_param_error matching
+        self.assertTrue(lo_mod.is_reasoning_param_error("Unknown field: reasoning_effort"))
+        self.assertTrue(lo_mod.is_reasoning_param_error("Unsupported value for reasoning.effort"))
+        self.assertTrue(lo_mod.is_reasoning_param_error("invalid parameter: effort"))
+        self.assertFalse(lo_mod.is_reasoning_param_error("Unauthorized: invalid API key"))
+        self.assertFalse(lo_mod.is_reasoning_param_error("Rate limit exceeded (429)"))
+        self.assertFalse(lo_mod.is_reasoning_param_error("Internal server error 500"))
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes) -> None:
+                self.status = status
+                self._body = body
+                self.content = self
+
+            async def text(self) -> str:
+                return self._body.decode("utf-8", errors="replace")
+
+            async def iter_any(self):
+                if self._body:
+                    yield self._body
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+        class _FakeSession:
+            def __init__(self, responses: list[_FakeResp], seen: list[dict]) -> None:
+                self._responses = list(responses)
+                self._seen = seen
+
+            def post(self, _url: str, json: dict | None = None, **_kw):
+                self._seen.append(dict(json or {}))
+                return self._responses.pop(0)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_a):
+                return False
+
+        sample_body = {"messages": [{"role": "user", "content": "hi"}]}
+
+        # 2. _stream_direct_openai_turn retries without reasoning_effort on 400
+        seen_oai: list[dict] = []
+        oai_sse = (
+            b'data: {"choices":[{"delta":{"content":"HELLO"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        oai_resps = [
+            _FakeResp(400, b'{"error":{"message":"Unknown field: reasoning_effort"}}'),
+            _FakeResp(200, oai_sse),
+        ]
+        with mock.patch.object(
+            oc_mod.aiohttp, "ClientSession", return_value=_FakeSession(oai_resps, seen_oai)
+        ):
+            out = [
+                c
+                async for c in oc_mod._stream_direct_openai_turn(
+                    sample_body,
+                    {"base_url": "http://127.0.0.1:9/v1", "model": "m", "api_key": "", "headers": {}},
+                    selected_model="prov/m",
+                    reasoning="low",
+                )
+            ]
+        self.assertIn("HELLO", "".join(out))
+        self.assertEqual(len(seen_oai), 2)
+        self.assertEqual(seen_oai[0].get("reasoning_effort"), "low")
+        self.assertNotIn("reasoning_effort", seen_oai[1])
+
+        # 3. opencode CLI path passes model#variant and retries plain model on failure
+        seen_oc_cmds: list[list[str]] = []
+
+        async def _fake_oc_run(args, _cwd, _env):
+            seen_oc_cmds.append(list(args))
+            if len(seen_oc_cmds) == 1:
+                return 1, [], "unknown variant"
+            return 0, ["CLI_OK"], ""
+
+        with (
+            mock.patch.object(oc_mod, "_load_opencode_config", return_value=({}, None)),
+            mock.patch.object(oc_mod, "resolve_opencode_bin", return_value="/usr/bin/opencode"),
+            mock.patch.object(oc_mod, "list_opencode_models", return_value=[{"id": "opencode/big-pickle", "label": "BP"}]),
+            mock.patch.object(oc_mod, "_run_opencode_cli_once", side_effect=_fake_oc_run),
+        ):
+            oc_out = [
+                c async for c in oc_mod.stream_opencode_turn(sample_body, model="opencode/big-pickle", reasoning="low")
+            ]
+        self.assertIn("CLI_OK", "".join(oc_out))
+        self.assertEqual(len(seen_oc_cmds), 2)
+        self.assertIn("opencode/big-pickle#low", seen_oc_cmds[0])
+        self.assertIn("opencode/big-pickle", seen_oc_cmds[1])
+        self.assertNotIn("opencode/big-pickle#low", seen_oc_cmds[1])
+
+        # 4. codex_oauth supports "none" and retries without reasoning on 400
+        codex_payload = codex_mod._anthropic_to_responses_payload(sample_body, "gpt-5.6-luna", reasoning="none")
+        self.assertEqual(codex_payload.get("reasoning"), {"effort": "none"})
+        seen_codex: list[dict] = []
+        codex_sse = (
+            b'event: response.output_text.delta\n'
+            b'data: {"type":"response.output_text.delta","delta":"CDX_OK"}\n\n'
+        )
+        codex_resps = [
+            _FakeResp(400, b'{"error":"Unsupported value for reasoning.effort"}'),
+            _FakeResp(200, codex_sse),
+        ]
+        with (
+            mock.patch.object(codex_mod, "resolve_codex_credentials", new=mock.AsyncMock(return_value=("tok", "acc"))),
+            mock.patch.object(codex_mod.aiohttp, "ClientSession", return_value=_FakeSession(codex_resps, seen_codex)),
+        ):
+            cdx_out = [
+                c async for c in codex_mod.stream_codex_turn(sample_body, model="gpt-5.6-luna", reasoning="none")
+            ]
+        self.assertIn("CDX_OK", "".join(cdx_out))
+        self.assertEqual(len(seen_codex), 2)
+        self.assertEqual(seen_codex[0].get("reasoning"), {"effort": "none"})
+        self.assertNotIn("reasoning", seen_codex[1])
+
+        # 5. claude_cli maps xhigh -> --effort max, omits for none, retries without --effort
+        seen_claude_cmds: list[list[str]] = []
+
+        async def _fake_claude_run(args, _cwd, _env):
+            seen_claude_cmds.append(list(args))
+            if "--effort" in args and len(seen_claude_cmds) == 1:
+                return 1, [], "error: unknown option '--effort'"
+            return 0, ["CLAUDE_OK"], ""
+
+        with (
+            mock.patch.object(claude_mod, "resolve_claude_bin", return_value="/usr/bin/claude"),
+            mock.patch.object(claude_mod, "_run_claude_once", side_effect=_fake_claude_run),
+        ):
+            cl_out1 = [c async for c in claude_mod.stream_claude_turn(sample_body, model="sonnet", reasoning="xhigh")]
+            cl_out2 = [c async for c in claude_mod.stream_claude_turn(sample_body, model="sonnet", reasoning="none")]
+        self.assertIn("CLAUDE_OK", "".join(cl_out1))
+        self.assertIn("CLAUDE_OK", "".join(cl_out2))
+        self.assertEqual(seen_claude_cmds[0][-2:], ["--effort", "max"])
+        self.assertNotIn("--effort", seen_claude_cmds[1])
+        self.assertNotIn("--effort", seen_claude_cmds[2])
+
+        # 6. JS selector renders .rp-ctl-tier badge and uses unified UNIVERSAL_EFFORT_TIERS
+        js_src = (REPO_ROOT / "web_assets" / "agent_model_selector.js").read_text(encoding="utf-8")
+        self.assertIn("UNIVERSAL_EFFORT_TIERS", js_src)
+        self.assertNotIn("OPENAI_EFFORT_PROVIDERS", js_src)
+        self.assertIn("rp-ctl-tier", js_src)
 
 
 if __name__ == "__main__":
