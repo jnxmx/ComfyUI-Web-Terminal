@@ -65,7 +65,7 @@ class LLMRouter:
                 },
                 probe_codex_readiness(),
                 probe_agy_readiness(),
-                probe_claude_readiness(),
+                probe_claude_readiness(force=force),
                 probe_opencode_readiness(),
                 probe_local_openai_readiness(),
             ]

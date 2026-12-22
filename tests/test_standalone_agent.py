@@ -1006,7 +1006,7 @@ while True:
         # 5. claude_cli maps xhigh -> --effort max, omits for none, retries without --effort
         seen_claude_cmds: list[list[str]] = []
 
-        async def _fake_claude_run(args, _cwd, _env):
+        async def _fake_claude_run(args, _cwd, _env, stdin_payload=None):
             seen_claude_cmds.append(list(args))
             if "--effort" in args and len(seen_claude_cmds) == 1:
                 return 1, [], "error: unknown option '--effort'"
