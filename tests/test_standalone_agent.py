@@ -1138,5 +1138,20 @@ while True:
                 self.assertNotIn("host", lower_hdrs)
 
 
+class TestSubprocessEnvScrubbing(unittest.TestCase):
+    def test_build_clean_subprocess_env_scrubs_ag_ls_proxy(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AG_LS_PROXY": "http://127.0.0.1:53129",
+                "ANTHROPIC_API_KEY": "sk-ant-secret",
+            },
+            clear=False,
+        ):
+            env = sse_mod.build_clean_subprocess_env()
+            self.assertNotIn("AG_LS_PROXY", env)
+            self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+
 if __name__ == "__main__":
     unittest.main()

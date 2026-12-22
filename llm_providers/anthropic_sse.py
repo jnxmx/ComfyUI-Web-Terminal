@@ -34,6 +34,8 @@ _SCRUB_ENV_KEYS = frozenset(
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "OPENROUTER_API_KEY",
+        # Antigravity's local ag_proxy (exported to macOS launchd) can return 502 Bad Gateway for agy subprocesses.
+        "AG_LS_PROXY",
     }
 )
 
