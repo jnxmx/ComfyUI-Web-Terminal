@@ -135,6 +135,7 @@ function makeHarness(options = {}) {
     XMLHttpRequest: MockXMLHttpRequest,
     __rpGuestDisabled: Boolean(options.disabled),
     __rpCloudProxyEnabled: options.cloudProxyEnabled === true,
+    ...(options.crypto !== undefined ? { crypto: options.crypto } : {}),
     fetch: (input, init) => {
       const url = typeof input === "string" ? input : input && input.url;
       origFetchCalls.push({ url, init });
@@ -155,7 +156,11 @@ function makeHarness(options = {}) {
     btoa: (s) => Buffer.from(s, "binary").toString("base64"),
     setTimeout,
     clearTimeout,
-    Promise
+    Promise,
+    Uint8Array,
+    Uint32Array,
+    DataView,
+    ArrayBuffer
   };
   windowObj.window = windowObj;
 
@@ -403,13 +408,92 @@ async function testNativePassthroughCloudProxyOnRemoteOrigin() {
   );
 }
 
+async function testInsecureContextCryptoPolyfill() {
+  const nodeCrypto = require("crypto");
+
+  const getRandomValues = (arr) => nodeCrypto.randomFillSync(arr);
+  const hInsecure = makeHarness({
+    origin: "http://193.51.201.150:7860",
+    disabled: true,
+    crypto: { getRandomValues }
+  });
+
+  assert.ok(hInsecure.window.crypto.subtle, "must install crypto.subtle on insecure HTTP");
+  assert.strictEqual(typeof hInsecure.window.crypto.subtle.digest, "function");
+  assert.strictEqual(typeof hInsecure.window.crypto.randomUUID, "function");
+
+  const makePseudoRandomBytes = (n) => {
+    const out = new Uint8Array(n);
+    let seed = 0x12345678;
+    for (let i = 0; i < n; i++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      out[i] = (seed >>> 24) & 0xff;
+    }
+    return out;
+  };
+
+  const fullSliceBuf = new Uint8Array(80);
+  fullSliceBuf.set(makePseudoRandomBytes(80));
+  const slicedView = fullSliceBuf.subarray(13, 68);
+
+  const vectors = [
+    ["empty", new Uint8Array(0), "SHA-256"],
+    ["abc", Buffer.from("abc", "utf8"), { name: "sha-256" }],
+    ["55-bytes", makePseudoRandomBytes(55), "SHA-256"],
+    ["56-bytes", makePseudoRandomBytes(56), "SHA-256"],
+    ["64-bytes", makePseudoRandomBytes(64), "SHA-256"],
+    ["1000-bytes", makePseudoRandomBytes(1000), { name: "SHA-256" }],
+    ["subarray-offset", slicedView, "SHA-256"]
+  ];
+
+  for (const [label, data, alg] of vectors) {
+    const expectedHex = nodeCrypto.createHash("sha256").update(data).digest("hex");
+    const digestInput =
+      label === "empty" || label === "subarray-offset"
+        ? data
+        : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+    const actualBuf = await hInsecure.window.crypto.subtle.digest(alg, digestInput);
+    assert.ok(actualBuf instanceof ArrayBuffer, `${label}: must return ArrayBuffer`);
+    const actualHex = Buffer.from(new Uint8Array(actualBuf)).toString("hex");
+    assert.strictEqual(actualHex, expectedHex, `${label}: SHA-256 mismatch`);
+  }
+
+  let rejected = false;
+  try {
+    await hInsecure.window.crypto.subtle.digest("SHA-1", new Uint8Array([1, 2, 3]));
+  } catch (err) {
+    rejected = true;
+    assert.match(String(err), /Unsupported digest algorithm/i);
+  }
+  assert.ok(rejected, "unsupported algorithm must reject");
+
+  const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  const seen = new Set();
+  for (let i = 0; i < 16; i++) {
+    const u = hInsecure.window.crypto.randomUUID();
+    assert.match(u, uuidRe, `invalid UUID v4: ${u}`);
+    assert.ok(!seen.has(u), "UUIDs must be distinct");
+    seen.add(u);
+  }
+
+  const nativeDigest = async () => new ArrayBuffer(32);
+  const nativeRandomUUID = () => "native-uuid";
+  const hNative = makeHarness({
+    origin: "https://cloud.comfy.org",
+    crypto: { subtle: { digest: nativeDigest }, randomUUID: nativeRandomUUID }
+  });
+  assert.strictEqual(hNative.window.crypto.subtle.digest, nativeDigest, "must not override native subtle.digest");
+  assert.strictEqual(hNative.window.crypto.randomUUID, nativeRandomUUID, "must not override native randomUUID");
+}
+
 (async () => {
   await testGuestModeStubsFetchAndXhr();
   await testRealApiKeyXhrFallbackOnCorsNetworkAndHttpErrors();
   await testRealApiKeyPassesThrough200AndStubsConsentAndBypassesNonCloud();
   await testDisabledModeNeverStubsOrFallsBack();
   await testNativePassthroughCloudProxyOnRemoteOrigin();
-  console.log("test_guest_auth.js: all 5 test groups passed");
+  await testInsecureContextCryptoPolyfill();
+  console.log("test_guest_auth.js: all 6 test groups passed");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
