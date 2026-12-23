@@ -262,13 +262,21 @@ def _absolutize_file_refs(obj: Any, config_dir: Optional[Path]) -> Any:
 
 
 def _build_isolated_opencode_config(cfg: dict[str, Any], cfg_dir: Optional[Path]) -> dict[str, Any]:
-    """Build a minimal OpenCode config with MCP servers, plugins, skills, and tools disabled."""
+    """Build a minimal OpenCode config with MCP servers, plugins, and skills disabled.
+
+    Uses `"effect": "ask"` so non-interactive `opencode run` auto-rejects all local
+    tool calls without stripping built-in tool schemas (avoiding OpenCode Gateway's
+    429 FreeUsageLimitError refusal on `opencode/*-free` models).
+    """
     isolated: dict[str, Any] = {
         "lsp": False,
         "mcp": {"servers": {}},
         "plugins": [],
         "skills": [],
-        "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
+        # Use "ask" instead of "deny": non-interactive `opencode run` auto-rejects
+        # all tool calls, while keeping tool schemas intact so OpenCode Gateway
+        # does not reject `opencode/*-free` models with 429 FreeUsageLimitError.
+        "permissions": [{"action": "*", "resource": "*", "effect": "ask"}],
     }
     for key in ("providers", "provider"):
         val = cfg.get(key)
