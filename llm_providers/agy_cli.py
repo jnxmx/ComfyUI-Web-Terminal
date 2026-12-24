@@ -46,7 +46,8 @@ _MODELS_CACHE: Optional[list[dict[str, str]]] = None
 _MODELS_CACHE_AT: float = 0.0
 
 _ACP_MAX_LINE_BYTES = 16 * 1024 * 1024
-_ACP_MAX_PROMPT_CHARS = 300_000
+_ACP_MAX_PROMPT_CHARS = 140_000
+_ACP_MAX_PROMPT_UTF8_BYTES = 170_000
 _ACP_INIT_TIMEOUT_S = 20.0
 _ACP_SESSION_TIMEOUT_S = 30.0
 _ACP_TURN_TIMEOUT_S = 600.0
@@ -723,9 +724,21 @@ class _AgyAcpManager:
             ):
                 start_idx += 1
             text = build_cli_delta_prompt(body, start_idx, max_chars=_ACP_MAX_PROMPT_CHARS)
+            for _ in range(2):
+                utf8_len = len(text.encode("utf-8"))
+                if utf8_len <= _ACP_MAX_PROMPT_UTF8_BYTES:
+                    break
+                shrunk_chars = max(8_000, int(len(text) * (_ACP_MAX_PROMPT_UTF8_BYTES - 4_000) / utf8_len))
+                text = build_cli_delta_prompt(body, start_idx, max_chars=shrunk_chars)
             images = extract_acp_image_blocks(body, start_index=start_idx)
         else:
             text = build_cli_prompt(body, can_read_staged_files=False, max_chars=_ACP_MAX_PROMPT_CHARS)
+            for _ in range(2):
+                utf8_len = len(text.encode("utf-8"))
+                if utf8_len <= _ACP_MAX_PROMPT_UTF8_BYTES:
+                    break
+                shrunk_chars = max(8_000, int(len(text) * (_ACP_MAX_PROMPT_UTF8_BYTES - 4_000) / utf8_len))
+                text = build_cli_prompt(body, can_read_staged_files=False, max_chars=shrunk_chars)
             images = extract_acp_image_blocks(body, start_index=0)
         blocks: list[dict[str, str]] = [{"type": "text", "text": text}]
         blocks.extend(images)
@@ -925,7 +938,7 @@ async def _stream_agy_print_turn(
     for ev in emitter.start_message():
         yield ev
 
-    prompt_budget = 110_000 if os.name == "nt" else 400_000
+    prompt_budget = 110_000 if os.name == "nt" else _ACP_MAX_PROMPT_CHARS
     with tempfile.TemporaryDirectory(prefix="rp-agy-") as tmp:
         tmp_dir = Path(tmp)
         staged = stage_turn_images(body, tmp_dir)
