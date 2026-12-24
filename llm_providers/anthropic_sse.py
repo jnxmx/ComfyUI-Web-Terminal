@@ -13,9 +13,14 @@ from typing import Any, Optional
 _TOOL_CALL_OPEN = "<comfy_tool_call>"
 _TOOL_CALL_CLOSE = "</comfy_tool_call>"
 _TOOL_CALL_RE = re.compile(
-    r"<comfy_tool_call>\s*(\{.*?\})\s*</comfy_tool_call>",
+    r"<comfy_tool_call>(.*?)</comfy_tool_call>",
     re.DOTALL,
 )
+_TOOL_CALL_FENCE_RE = re.compile(
+    r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+_TOOL_CALL_TRAILING_NOISE = " \t\r\n}`],;"
 
 _SCRUB_ENV_KEYS = frozenset(
     {
@@ -650,21 +655,84 @@ def build_cli_delta_prompt(body: dict[str, Any], start_index: int, *, max_chars:
     return joined + "\n\n" + reminder
 
 
-def _parse_single_tool_call(raw_json: str, full_tag: str) -> dict[str, Any]:
+def _strip_trailing_json_commas(text: str) -> str:
+    """Remove trailing commas before '}' or ']' outside JSON string literals."""
+    out: list[str] = []
+    in_str = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in ("}", "]"):
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _decode_tool_call_json(raw_json: str) -> Optional[dict[str, Any]]:
+    """Decode a <comfy_tool_call> JSON object, tolerating fences, trailing commas, and extra closing delimiters."""
+    text = raw_json.strip()
+    fence_match = _TOOL_CALL_FENCE_RE.match(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    brace_idx = text.find("{")
+    if brace_idx == -1:
+        return None
+    candidate = text[brace_idx:]
+
+    def _is_valid_call(obj: Any) -> bool:
+        return isinstance(obj, dict) and isinstance(obj.get("name"), str) and bool(obj["name"].strip())
+
     try:
-        parsed = json.loads(raw_json)
-        if isinstance(parsed, dict) and isinstance(parsed.get("name"), str) and parsed["name"].strip():
-            tool_input = parsed.get("input")
-            if not isinstance(tool_input, dict):
-                tool_input = {}
-            return {
-                "type": "tool_use",
-                "id": f"toolu_{uuid.uuid4().hex[:20]}",
-                "name": parsed["name"].strip(),
-                "input": tool_input,
-            }
+        parsed = json.loads(candidate)
+        return parsed if _is_valid_call(parsed) else None
     except Exception:
         pass
+
+    decoder = json.JSONDecoder(strict=False)
+    for variant in (candidate, _strip_trailing_json_commas(candidate)):
+        try:
+            parsed, end = decoder.raw_decode(variant)
+        except Exception:
+            continue
+        if _is_valid_call(parsed) and variant[end:].strip(_TOOL_CALL_TRAILING_NOISE) == "":
+            return parsed
+    return None
+
+
+def _parse_single_tool_call(raw_json: str, full_tag: str) -> dict[str, Any]:
+    parsed = _decode_tool_call_json(raw_json)
+    if parsed is not None:
+        tool_input = parsed.get("input")
+        if not isinstance(tool_input, dict):
+            tool_input = {}
+        return {
+            "type": "tool_use",
+            "id": f"toolu_{uuid.uuid4().hex[:20]}",
+            "name": parsed["name"].strip(),
+            "input": tool_input,
+        }
     return {"type": "text", "text": full_tag}
 
 
@@ -721,7 +789,7 @@ class StreamingToolCallSplitter:
         self._buf = ""
         self._in_tag = False
         if was_in_tag:
-            return [{"type": "text", "text": f"{_TOOL_CALL_OPEN}{rem}"}]
+            return [_parse_single_tool_call(rem.strip(), f"{_TOOL_CALL_OPEN}{rem}")]
         return parse_cli_tool_calls(rem) if _TOOL_CALL_OPEN in rem else [{"type": "text", "text": rem}]
 
 
@@ -733,25 +801,7 @@ def parse_cli_tool_calls(text: str) -> list[dict[str, Any]]:
         prefix = text[pos : match.start()].strip()
         if prefix:
             blocks.append({"type": "text", "text": prefix})
-        raw_json = match.group(1)
-        try:
-            parsed = json.loads(raw_json)
-            if isinstance(parsed, dict) and isinstance(parsed.get("name"), str) and parsed["name"].strip():
-                tool_input = parsed.get("input")
-                if not isinstance(tool_input, dict):
-                    tool_input = {}
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "id": f"toolu_{uuid.uuid4().hex[:20]}",
-                        "name": parsed["name"].strip(),
-                        "input": tool_input,
-                    }
-                )
-            else:
-                blocks.append({"type": "text", "text": match.group(0)})
-        except Exception:
-            blocks.append({"type": "text", "text": match.group(0)})
+        blocks.append(_parse_single_tool_call(match.group(1).strip(), match.group(0)))
         pos = match.end()
 
     tail = text[pos:].strip()

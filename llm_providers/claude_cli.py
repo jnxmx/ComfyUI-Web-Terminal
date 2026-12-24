@@ -422,7 +422,9 @@ async def stream_claude_turn(
                 "Inspect them visually to answer the user.]"
             )
         stdin_payload = _build_claude_stream_input(prompt, images)
-        base_args = [
+        empty_mcp = tmp_dir / "empty_mcp.json"
+        empty_mcp.write_text('{"mcpServers":{}}', encoding="utf-8")
+        minimal_args = [
             exe,
             "-p",
             "--input-format",
@@ -435,6 +437,13 @@ async def stream_claude_turn(
             "--model",
             selected_model,
         ]
+        isolation_args = [
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--mcp-config",
+            str(empty_mcp),
+        ]
+        base_args = [*minimal_args, *isolation_args]
         effort_val = _claude_effort_value(reasoning)
         args = [*base_args, "--effort", effort_val] if effort_val else list(base_args)
         cli_env = build_clean_subprocess_env()
@@ -447,6 +456,13 @@ async def stream_claude_turn(
             and ("effort" in low_err or "unknown option" in low_err or "unrecognized" in low_err)
         ):
             rc, text_chunks, err_text = await _run_claude_once(base_args, tmp_dir, cli_env, stdin_payload=stdin_payload)
+            low_err = err_text.lower()
+        if (
+            rc != 0
+            and not text_chunks
+            and ("unknown option" in low_err or "unrecognized" in low_err)
+        ):
+            rc, text_chunks, err_text = await _run_claude_once(minimal_args, tmp_dir, cli_env, stdin_payload=stdin_payload)
             low_err = err_text.lower()
         if not images and rc != 0 and not text_chunks and "input-format" in low_err:
             legacy_args = [

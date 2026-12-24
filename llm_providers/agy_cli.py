@@ -265,7 +265,12 @@ class _AgyAcpClient:
         )
 
     def _acp_command(self) -> list[str]:
-        return [self.exe, "acp", "--dangerously-skip-permissions"]
+        return [
+            self.exe,
+            "acp",
+            "--dangerously-skip-permissions",
+            "--include-default-customizations=false",
+        ]
 
     async def start(self) -> None:
         if self.is_alive:
