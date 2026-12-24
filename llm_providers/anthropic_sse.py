@@ -463,6 +463,50 @@ def _render_message_block(
     return f"[{role}]\n" + "\n".join(msg_chunks)
 
 
+def _trim_transcript_to_budget(transcript_blocks: list[str], avail_chars: int) -> list[str]:
+    """Fit transcript_blocks within avail_chars while preserving the initial user prompt and trimming oversized blocks."""
+    if not transcript_blocks:
+        return []
+    sep_cost = 2 * len(transcript_blocks)
+    avail = max(0, avail_chars - sep_cost)
+    if sum(len(b) for b in transcript_blocks) <= avail:
+        return transcript_blocks
+
+    first = transcript_blocks[0]
+    rest = list(transcript_blocks[1:])
+    if not rest:
+        return [_trim_head_tail(first, avail, "\n...[tool output trimmed]...\n")]
+
+    first_cap = min(len(first), max(min(avail, 256), avail // 3), 8_000)
+    if len(first) > first_cap:
+        first = _trim_head_tail(first, first_cap, "\n...[prompt trimmed]...\n")
+
+    rest_budget = max(0, avail - len(first))
+    trimmed_rest = list(rest)
+    fixed = [False] * len(trimmed_rest)
+    while True:
+        remaining = rest_budget - sum(len(b) for i, b in enumerate(trimmed_rest) if fixed[i])
+        unfixed_idxs = [i for i, f in enumerate(fixed) if not f]
+        if not unfixed_idxs:
+            break
+        fair_share = max(0, remaining // len(unfixed_idxs))
+        newly_fixed = False
+        for i in unfixed_idxs:
+            if len(trimmed_rest[i]) <= fair_share:
+                fixed[i] = True
+                newly_fixed = True
+        if not newly_fixed:
+            for i in unfixed_idxs:
+                trimmed_rest[i] = _trim_head_tail(
+                    trimmed_rest[i],
+                    fair_share,
+                    "\n...[tool output trimmed]...\n",
+                )
+            break
+
+    return [first] + trimmed_rest
+
+
 def build_cli_prompt(
     body: dict[str, Any],
     *,
@@ -509,54 +553,75 @@ def build_cli_prompt(
     if len(prompt) <= max_chars:
         return prompt
 
-    # Step 2: Trim [System Instructions] while keeping transcript + recent turns intact
+    min_sys_keep = (
+        min(len(sys_block), 8_000)
+        if max_chars >= 20_000
+        else min(len(sys_block), max(0, max_chars // 4))
+    )
+
+    # Step 2: Trim [System Instructions] without dropping below min_sys_keep
     if sys_block:
         non_sys = _assemble_prompt_sections("", env_block, tools_block, transcript_blocks)
-        # Keep at least 8,000 chars of sys_block if available when total non_sys allows it
-        remaining_sys = max_chars - len(non_sys) - 2
-        if remaining_sys >= 8_000:
-            sys_block = _trim_head_tail(sys_block, remaining_sys, "\n...[system instructions trimmed]...\n")
+        target_sys = max(min_sys_keep, max_chars - len(non_sys) - 2)
+        if len(sys_block) > target_sys:
+            sys_block = _trim_head_tail(sys_block, target_sys, "\n...[system instructions trimmed]...\n")
             prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
             if len(prompt) <= max_chars:
                 return prompt
-        else:
-            min_sys = min(len(sys_block), max(0, max_chars - len(non_sys) - 2), 8_000)
-            target_sys = max(min_sys, min(len(sys_block), 8_000)) if max_chars > len(non_sys) + 8_000 else max(0, remaining_sys)
-            if target_sys >= 200:
-                sys_block = _trim_head_tail(sys_block, target_sys, "\n...[system instructions trimmed]...\n")
-            elif len(sys_block) > 8_000:
-                sys_block = _trim_head_tail(sys_block, 8_000, "\n...[system instructions trimmed]...\n")
 
-    # Step 3: Truncate older transcript turns (preserve last 2 messages, always preserve final message)
+    # Step 3: Compact/drop middle transcript turns while ALWAYS preserving transcript_blocks[0] and the last 2 messages
     if len(transcript_blocks) > 2:
-        protected_tail = transcript_blocks[-2:]
-        older = list(transcript_blocks[:-2])
-        # First cap any huge older turn (e.g. bulky tool results) to 2,000 chars
-        older = [
+        first_block = transcript_blocks[0]
+        if len(first_block) > 8_000:
+            first_block = _trim_head_tail(first_block, 8_000, "\n...[prompt trimmed]...\n")
+        protected_tail = list(transcript_blocks[-2:])
+        middle = [
             (blk[:1980] + "\n...[truncated]..." if len(blk) > 2_000 else blk)
-            for blk in older
+            for blk in transcript_blocks[1:-2]
         ]
-        transcript_blocks = older + protected_tail
+        transcript_blocks = [first_block] + middle + protected_tail
         prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
         if len(prompt) <= max_chars:
             return prompt
 
-        # Drop oldest turns one by one while leaving marker and keeping protected_tail intact
         omitted = False
-        while older and len(_assemble_prompt_sections(sys_block, env_block, tools_block, (["[... earlier turns omitted ...]"] if omitted else []) + older + protected_tail)) > max_chars:
-            older.pop(0)
+        while middle and len(
+            _assemble_prompt_sections(
+                sys_block,
+                env_block,
+                tools_block,
+                [first_block] + (["[... earlier turns omitted ...]"] if omitted else []) + middle + protected_tail,
+            )
+        ) > max_chars:
+            middle.pop(0)
             omitted = True
-        transcript_blocks = (["[... earlier turns omitted ...]"] if omitted else []) + older + protected_tail
+        transcript_blocks = [first_block] + (["[... earlier turns omitted ...]"] if omitted else []) + middle + protected_tail
         prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
         if len(prompt) <= max_chars:
             return prompt
 
-    # Step 4: Drop tool descriptions completely, then trim sys_block to fit remaining budget
+    # Step 4: Drop tool descriptions completely
     tools_block = _format_tools_block(tools, compact_schema=True, max_desc_chars=0)
     prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
     if len(prompt) <= max_chars:
         return prompt
 
+    # Step 5: Trim sys_block down to min_sys_keep, then trim oversized transcript blocks (e.g. giant latest tool_result)
+    if sys_block and len(sys_block) > min_sys_keep:
+        sys_block = _trim_head_tail(sys_block, min_sys_keep, "\n...[system instructions trimmed]...\n")
+        prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
+        if len(prompt) <= max_chars:
+            return prompt
+
+    if transcript_blocks:
+        fixed_len = len(_assemble_prompt_sections(sys_block, env_block, tools_block, []))
+        avail_transcript = max(256, max_chars - fixed_len)
+        transcript_blocks = _trim_transcript_to_budget(transcript_blocks, avail_transcript)
+        prompt = _assemble_prompt_sections(sys_block, env_block, tools_block, transcript_blocks)
+        if len(prompt) <= max_chars:
+            return prompt
+
+    # Final safety guard only for tiny synthetic max_chars
     if sys_block:
         non_sys = _assemble_prompt_sections("", env_block, tools_block, transcript_blocks)
         avail_sys = max(0, max_chars - len(non_sys) - 2)

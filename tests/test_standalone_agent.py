@@ -731,18 +731,33 @@ while True:
             body1 = {
                 "system": "SYS",
                 "tools": [{"name": "ls_nodes", "description": "list", "input_schema": {"type": "object", "properties": {}}}],
-                "messages": [{"role": "user", "content": f"FULL_CONTEXT_CHECK {big_filler}"}],
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"FULL_CONTEXT_CHECK {big_filler}",
+                                "cache_control": {"type": "ephemeral"},
+                            }
+                        ],
+                    }
+                ],
             }
             body2 = {
                 **body1,
-                "messages": body1["messages"]
-                + [
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": f"FULL_CONTEXT_CHECK {big_filler}"}]},
                     {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ls_nodes", "input": {}}]},
                     {
                         "role": "user",
                         "content": [
                             {"type": "tool_result", "tool_use_id": "t1", "content": "NODE_42"},
-                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+                            {
+                                "type": "image",
+                                "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"},
+                                "cache_control": {"type": "ephemeral"},
+                            },
                         ],
                     },
                 ],

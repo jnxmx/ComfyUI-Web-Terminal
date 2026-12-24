@@ -46,7 +46,7 @@ _MODELS_CACHE: Optional[list[dict[str, str]]] = None
 _MODELS_CACHE_AT: float = 0.0
 
 _ACP_MAX_LINE_BYTES = 16 * 1024 * 1024
-_ACP_MAX_PROMPT_CHARS = 150_000
+_ACP_MAX_PROMPT_CHARS = 300_000
 _ACP_INIT_TIMEOUT_S = 20.0
 _ACP_SESSION_TIMEOUT_S = 30.0
 _ACP_TURN_TIMEOUT_S = 600.0
@@ -186,16 +186,49 @@ def _hash_json(obj: Any) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _fingerprint_turn(body: dict[str, Any]) -> tuple[str, list[str]]:
+def _strip_volatile_cache_fields(obj: Any) -> Any:
+    """Recursively drop volatile Anthropic cache_control metadata before hashing."""
+    if isinstance(obj, dict):
+        return {k: _strip_volatile_cache_fields(v) for k, v in obj.items() if k != "cache_control"}
+    if isinstance(obj, list):
+        return [_strip_volatile_cache_fields(item) for item in obj]
+    return obj
+
+
+def _message_skeleton_hash(normalized_msg: Any) -> str:
+    """Hash a tool_result-only user message by its tool_use_ids so older result compaction preserves session reuse."""
+    if isinstance(normalized_msg, dict) and normalized_msg.get("role") == "user":
+        content = normalized_msg.get("content")
+        if (
+            isinstance(content, list)
+            and content
+            and all(isinstance(item, dict) and item.get("type") == "tool_result" for item in content)
+        ):
+            return _hash_json(
+                {
+                    "role": "user",
+                    "tool_result_ids": [str(item.get("tool_use_id") or "") for item in content],
+                }
+            )
+    return _hash_json(normalized_msg)
+
+
+def _fingerprint_turn(body: dict[str, Any]) -> tuple[str, list[str], list[str]]:
+    norm_tools = _strip_volatile_cache_fields(body.get("tools") or [])
     context_hash = _hash_json(
         {
             "system": extract_system_text(body),
-            "tools": body.get("tools") or [],
+            "tools": norm_tools,
         }
     )
     messages = body.get("messages") or []
-    msg_hashes = [_hash_json(msg) for msg in messages]
-    return context_hash, msg_hashes
+    msg_hashes: list[str] = []
+    msg_skeletons: list[str] = []
+    for msg in messages:
+        norm_msg = _strip_volatile_cache_fields(msg)
+        msg_hashes.append(_hash_json(norm_msg))
+        msg_skeletons.append(_message_skeleton_hash(norm_msg))
+    return context_hash, msg_hashes, msg_skeletons
 
 
 def _is_non_fallback_llm_error(message: str) -> bool:
@@ -508,9 +541,30 @@ class _AgyAcpSession:
     model_id: str = ""
     reasoning: str = ""
     prefix_hashes: list[str] = field(default_factory=list)
+    prefix_skeletons: list[str] = field(default_factory=list)
     last_used: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     dirty: bool = False
+
+
+def _session_prefix_matches(
+    sess: _AgyAcpSession,
+    msg_hashes: list[str],
+    msg_skeletons: list[str],
+) -> bool:
+    plen = len(sess.prefix_hashes)
+    if not (0 < plen < len(msg_hashes)):
+        return False
+    if msg_hashes[:plen] == sess.prefix_hashes:
+        return True
+    if (
+        sess.prefix_skeletons
+        and len(sess.prefix_skeletons) == plen
+        and msg_hashes[0] == sess.prefix_hashes[0]
+        and msg_skeletons[:plen] == sess.prefix_skeletons
+    ):
+        return True
+    return False
 
 
 class _AgyAcpManager:
@@ -573,6 +627,7 @@ class _AgyAcpManager:
         self,
         context_hash: str,
         msg_hashes: list[str],
+        msg_skeletons: list[str],
     ) -> Optional[_AgyAcpSession]:
         best: Optional[_AgyAcpSession] = None
         best_len = 0
@@ -580,7 +635,7 @@ class _AgyAcpManager:
             if sess.dirty or sess.context_hash != context_hash:
                 continue
             plen = len(sess.prefix_hashes)
-            if 0 < plen < len(msg_hashes) and msg_hashes[:plen] == sess.prefix_hashes:
+            if _session_prefix_matches(sess, msg_hashes, msg_skeletons):
                 if plen > best_len:
                     best = sess
                     best_len = plen
@@ -687,17 +742,16 @@ class _AgyAcpManager:
         client = await self._ensure_client(exe)
         avail_ids = [m["id"] for m in list_agy_models(exe)]
         selected_model = _apply_reasoning_variant(model or DEFAULT_AGY_MODELS[0]["id"], reasoning, avail_ids)
-        context_hash, msg_hashes = _fingerprint_turn(body)
+        context_hash, msg_hashes, msg_skeletons = _fingerprint_turn(body)
 
-        candidate = self._find_matching_session(context_hash, msg_hashes)
+        candidate = self._find_matching_session(context_hash, msg_hashes, msg_skeletons)
         if candidate is not None:
             await candidate.lock.acquire()
             still_valid = (
                 not candidate.dirty
                 and client.is_alive
                 and candidate.context_hash == context_hash
-                and 0 < len(candidate.prefix_hashes) < len(msg_hashes)
-                and msg_hashes[: len(candidate.prefix_hashes)] == candidate.prefix_hashes
+                and _session_prefix_matches(candidate, msg_hashes, msg_skeletons)
             )
             if not still_valid:
                 candidate.lock.release()
@@ -786,6 +840,7 @@ class _AgyAcpManager:
                 yield ev
 
             sess.prefix_hashes = list(msg_hashes)
+            sess.prefix_skeletons = list(msg_skeletons)
             sess.last_used = time.monotonic()
         except (asyncio.CancelledError, GeneratorExit):
             sess.dirty = True

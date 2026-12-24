@@ -413,7 +413,7 @@ async def stream_claude_turn(
             body,
             staged_images={},
             can_read_staged_files=False,
-            max_chars=120_000,
+            max_chars=300_000,
         )
         if images:
             prompt += (
