@@ -202,6 +202,105 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 mitm.stop()
 
+    async def test_tunnel_hub_register_ws_fails_orphaned_pending_requests(self):
+        loop = asyncio.get_running_loop()
+        hub = tunnel_mod.TunnelHub(passthrough=False)
+        ws1 = mock.Mock(closed=False)
+        ws2 = mock.Mock(closed=False)
+
+        hub.register_ws(loop, ws1)
+        q: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+        fut: asyncio.Future[dict[str, object]] = loop.create_future()
+        hub._pending["req_1"] = (loop, q)
+        hub._rpc_pending["rpc_1"] = (loop, fut)
+
+        replaced = hub.register_ws(loop, ws2)
+        self.assertIs(replaced, ws1)
+        await asyncio.sleep(0)
+
+        err_frame = q.get_nowait()
+        self.assertEqual(err_frame["type"], "llm_error")
+        self.assertEqual(err_frame["status"], 503)
+        self.assertIn("replaced", str(err_frame["message"]).lower())
+        with self.assertRaises(RuntimeError):
+            fut.result()
+
+        # Stale unregister of ws1 must NOT clear ws2
+        hub.unregister_ws(ws1)
+        self.assertTrue(hub.is_connected)
+        self.assertIs(hub._ws, ws2)
+
+    async def test_mitm_does_not_fallback_to_comfy_cloud_local_handler_and_waits_for_bridge_reconnect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            hub = tunnel_mod.TunnelHub(passthrough=False)
+            hub._had_remote_ws = True
+            hub.RECONNECT_WAIT_S = 0.6
+            local_calls = 0
+
+            async def _local_should_not_run(_body: dict[str, object]):
+                nonlocal local_calls
+                local_calls += 1
+                raise RuntimeError("Unsupported desktop LLM provider: comfy_cloud")
+                yield  # pragma: no cover
+
+            hub.set_local_handler(_local_should_not_run, is_ready=lambda: False)
+            mitm = tunnel_mod.CloudMITMProxy(hub, tmp_path / "certs", agent_dir=tmp_path / "agent")
+            with mock.patch.object(tunnel_mod, "_ensure_windows_ca_trusted", return_value=True):
+                port = mitm.start()
+            try:
+                ssl_ctx = ssl.create_default_context(cafile=str(mitm.ca_pem))
+                proxy_url = f"http://127.0.0.1:{port}"
+                connector = aiohttp.TCPConnector(ssl=ssl_ctx)
+                async with aiohttp.ClientSession(connector=connector) as sess:
+                    # Case A: bridge stays down -> clean HTTP 503, local handler never called
+                    async with sess.post(
+                        "https://api.comfy.org/v1/messages",
+                        json={"model": "claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                        proxy=proxy_url,
+                    ) as resp:
+                        self.assertEqual(resp.status, 503)
+                        err_body = await resp.text()
+                    self.assertEqual(local_calls, 0)
+                    self.assertNotIn("Unsupported desktop LLM provider", err_body)
+
+                    # Case B: bridge reconnects mid-wait -> request succeeds over reconnected WS
+                    loop = asyncio.get_running_loop()
+
+                    class _FakeWS:
+                        closed = False
+
+                        async def send_str(self, raw: str) -> None:
+                            frame = json.loads(raw)
+                            if frame.get("type") == "llm_request":
+                                rid = frame["id"]
+                                hub.dispatch_ws_frame(
+                                    {
+                                        "type": "llm_sse_chunk",
+                                        "id": rid,
+                                        "data": 'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Reconnected OK"}}\n\n',
+                                    }
+                                )
+                                hub.dispatch_ws_frame({"type": "llm_done", "id": rid})
+
+                    async def _reconnect() -> None:
+                        await asyncio.sleep(0.15)
+                        hub.register_ws(loop, _FakeWS())  # type: ignore[arg-type]
+
+                    reconn_task = asyncio.create_task(_reconnect())
+                    async with sess.post(
+                        "https://api.comfy.org/v1/messages",
+                        json={"model": "claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                        proxy=proxy_url,
+                    ) as resp2:
+                        self.assertEqual(resp2.status, 200)
+                        body2 = await resp2.text()
+                    await reconn_task
+                    self.assertEqual(local_calls, 0)
+                    self.assertIn("Reconnected OK", body2)
+            finally:
+                mitm.stop()
+
     async def test_standalone_setup_disabled_by_default_and_works_when_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

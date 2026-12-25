@@ -235,7 +235,10 @@ def setup(
 
     llm_router = router or LLMRouter()
     manager.set_allow_private_remote(True)
-    manager.hub.set_local_handler(llm_router.stream_turn)
+    manager.hub.set_local_handler(
+        llm_router.stream_turn,
+        is_ready=lambda: llm_router.get_selection().get("provider") != "comfy_cloud",
+    )
 
     initial_sel = llm_router.get_selection()
     initial_passthrough = initial_sel.get("provider") == "comfy_cloud"

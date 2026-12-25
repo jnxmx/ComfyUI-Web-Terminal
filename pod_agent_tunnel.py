@@ -396,8 +396,29 @@ def _build_ca_bundle(ca_pem: Path, cert_dir: Path) -> Path:
     return bundle_path
 
 
+def _fail_pending_items(
+    pending_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]],
+    rpc_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]],
+    message: str,
+) -> None:
+    """Fail all queued LLM stream turns and RPC futures with a 503/RuntimeError."""
+    for p_loop, queue in pending_items:
+        with contextlib.suppress(Exception):
+            p_loop.call_soon_threadsafe(
+                queue.put_nowait,
+                {"type": "llm_error", "status": 503, "message": message},
+            )
+    for r_loop, fut in rpc_items:
+        with contextlib.suppress(Exception):
+            r_loop.call_soon_threadsafe(
+                lambda f=fut, msg=message: None if f.done() else f.set_exception(RuntimeError(msg))
+            )
+
+
 class TunnelHub:
     """Bridges incoming /v1/messages calls on the MITM proxy with the Desktop WS tunnel."""
+
+    RECONNECT_WAIT_S: float = 8.0
 
     def __init__(self, *, passthrough: bool = False) -> None:
         self._lock = threading.Lock()
@@ -406,13 +427,39 @@ class TunnelHub:
         self._passthrough: bool = bool(passthrough)
         self._pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = {}
         self._local_handler: Optional[Callable[[dict[str, Any]], Any]] = None
+        self._local_ready_fn: Optional[Callable[[], bool]] = None
         self._local_tasks: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Task[Any]]] = {}
         self._remote_capabilities: set[str] = set()
         self._rpc_pending: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = {}
+        self._had_remote_ws: bool = False
 
-    def set_local_handler(self, handler: Optional[Callable[[dict[str, Any]], Any]]) -> None:
+    def set_local_handler(
+        self,
+        handler: Optional[Callable[[dict[str, Any]], Any]],
+        *,
+        is_ready: Optional[Callable[[], bool]] = None,
+    ) -> None:
         with self._lock:
             self._local_handler = handler
+            self._local_ready_fn = is_ready
+
+    @property
+    def had_remote_ws(self) -> bool:
+        with self._lock:
+            return self._had_remote_ws
+
+    def can_use_local_handler(self) -> bool:
+        with self._lock:
+            handler = self._local_handler
+            ready_fn = self._local_ready_fn
+        if handler is None:
+            return False
+        if ready_fn is None:
+            return True
+        try:
+            return bool(ready_fn())
+        except Exception:
+            return False
 
     @property
     def passthrough(self) -> bool:
@@ -448,12 +495,26 @@ class TunnelHub:
             self._remote_capabilities = clean
 
     def register_ws(self, loop: asyncio.AbstractEventLoop, ws: web.WebSocketResponse) -> Optional[web.WebSocketResponse]:
+        pending_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        rpc_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[dict[str, Any]]]] = []
         with self._lock:
             old = self._ws
             self._main_loop = loop
             self._ws = ws
+            self._had_remote_ws = True
             self._remote_capabilities = set()
-            return old if old is not ws else None
+            if old is not None and old is not ws:
+                pending_items = list(self._pending.values())
+                self._pending.clear()
+                rpc_items = list(self._rpc_pending.values())
+                self._rpc_pending.clear()
+        if pending_items or rpc_items:
+            _fail_pending_items(
+                pending_items,
+                rpc_items,
+                "Desktop LLM tunnel replaced by newer connection",
+            )
+        return old if old is not ws else None
 
     def unregister_ws(self, ws: web.WebSocketResponse) -> None:
         pending_items: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
@@ -466,17 +527,12 @@ class TunnelHub:
                 self._pending.clear()
                 rpc_items = list(self._rpc_pending.values())
                 self._rpc_pending.clear()
-        for p_loop, queue in pending_items:
-            with contextlib.suppress(Exception):
-                p_loop.call_soon_threadsafe(
-                    queue.put_nowait,
-                    {"type": "llm_error", "status": 503, "message": "Desktop LLM tunnel disconnected"},
-                )
-        for r_loop, fut in rpc_items:
-            with contextlib.suppress(Exception):
-                r_loop.call_soon_threadsafe(
-                    lambda f=fut: None if f.done() else f.set_exception(RuntimeError("Desktop LLM tunnel disconnected"))
-                )
+        if pending_items or rpc_items:
+            _fail_pending_items(
+                pending_items,
+                rpc_items,
+                "Desktop LLM tunnel disconnected",
+            )
 
     def start_request(
         self,
@@ -489,15 +545,22 @@ class TunnelHub:
             ws = self._ws
             main_loop = self._main_loop
             local_handler = self._local_handler
+            had_remote_ws = self._had_remote_ws
             if ws is not None and not ws.closed and main_loop is not None:
                 self._pending[req_id] = (mitm_loop, queue)
                 use_local = False
-            elif local_handler is not None:
-                use_local = True
             else:
-                raise RuntimeError("RunPod-Desktop LLM tunnel is not connected")
+                use_local = True
 
         if use_local:
+            if local_handler is None or not self.can_use_local_handler():
+                msg = (
+                    "Desktop LLM bridge is temporarily disconnected; retry shortly"
+                    if had_remote_ws
+                    else "RunPod-Desktop LLM tunnel is not connected"
+                )
+                raise RuntimeError(msg)
+
             async def _run_local() -> None:
                 try:
                     async for chunk in local_handler(payload):  # type: ignore[misc]
@@ -1194,6 +1257,14 @@ class CloudMITMProxy:
             )
 
         mitm_loop = asyncio.get_running_loop()
+        if not self.hub.is_connected and self.hub.had_remote_ws and not self.hub.can_use_local_handler():
+            deadline = time.monotonic() + max(0.0, float(self.hub.RECONNECT_WAIT_S))
+            while (
+                not self.hub.is_connected
+                and not self.hub.can_use_local_handler()
+                and time.monotonic() < deadline
+            ):
+                await asyncio.sleep(0.2)
         try:
             req_id, queue = self.hub.start_request(mitm_loop, payload)
         except Exception as exc:
