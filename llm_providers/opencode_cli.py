@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import copy
 import json
+import logging
 import os
 import re
 import shutil
@@ -28,6 +29,8 @@ from .local_openai import (
     is_reasoning_param_error,
     translate_openai_sse_lines,
 )
+
+logger = logging.getLogger("ComfyUI-Web-Terminal.opencode_cli")
 
 _FILE_REF_RE = re.compile(r"^\{file:(.+)\}$")
 _ENV_REF_RE = re.compile(r"^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$")
@@ -603,6 +606,9 @@ async def stream_opencode_turn(
         else:
             for ev in emitter.emit_text_delta(block["text"]):
                 yield ev
+        if emitter.loop_broken:
+            logger.warning("Stopping OpenCode CLI turn due to tool-call loop: %s", emitter.loop_break_reason)
+            break
 
     for ev in emitter.finish():
         yield ev

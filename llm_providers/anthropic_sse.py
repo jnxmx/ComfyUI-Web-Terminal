@@ -80,10 +80,28 @@ def sse_event(event: str, data: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+DEFAULT_MAX_DUPLICATE_TOOL_CALLS = 3
+DEFAULT_MAX_TOOL_CALLS_PER_TURN = 64
+
+
+def _canonical_tool_signature(name: str, tool_input: Any) -> str:
+    try:
+        canon = json.dumps(tool_input, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    except Exception:
+        canon = repr(tool_input)
+    return f"{name}\0{canon}"
+
+
 class AnthropicStreamEmitter:
     """Stateful generator of valid Anthropic /v1/messages SSE frames."""
 
-    def __init__(self, model: str = "desktop-agent") -> None:
+    def __init__(
+        self,
+        model: str = "desktop-agent",
+        *,
+        max_duplicate_tool_calls: int = DEFAULT_MAX_DUPLICATE_TOOL_CALLS,
+        max_tool_calls_per_turn: int = DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+    ) -> None:
         self.model = model
         self.msg_id = f"msg_{uuid.uuid4().hex[:20]}"
         self.started = False
@@ -91,6 +109,26 @@ class AnthropicStreamEmitter:
         self.active_index: Optional[int] = None
         self.active_type: Optional[str] = None
         self.used_tool = False
+        self.max_duplicate_tool_calls = max(0, int(max_duplicate_tool_calls))
+        self.max_tool_calls_per_turn = max(0, int(max_tool_calls_per_turn))
+        self.tool_call_count = 0
+        self._tool_call_sig_counts: dict[str, int] = {}
+        self.loop_broken = False
+        self.loop_break_reason: Optional[str] = None
+
+    def record_tool_signature(self, name: str, tool_input: Any) -> bool:
+        if self.loop_broken:
+            return False
+        if self.max_duplicate_tool_calls <= 0:
+            return True
+        sig = _canonical_tool_signature(name, tool_input)
+        next_count = self._tool_call_sig_counts.get(sig, 0) + 1
+        if next_count > self.max_duplicate_tool_calls:
+            self.loop_broken = True
+            self.loop_break_reason = f"repeated identical tool call '{name}' ({next_count}x in one response)"
+            return False
+        self._tool_call_sig_counts[sig] = next_count
+        return True
 
     def start_message(self, input_tokens: int = 0) -> list[str]:
         if self.started:
@@ -124,7 +162,7 @@ class AnthropicStreamEmitter:
         return [sse_event("content_block_stop", {"type": "content_block_stop", "index": idx})]
 
     def emit_text_delta(self, text: str) -> list[str]:
-        if not text:
+        if not text or self.loop_broken:
             return []
         out = self.start_message()
         if self.active_type != "text":
@@ -152,11 +190,21 @@ class AnthropicStreamEmitter:
         return out
 
     def start_tool_use(self, name: str, tool_id: Optional[str] = None) -> tuple[str, list[str]]:
+        if self.loop_broken or (
+            self.max_tool_calls_per_turn > 0 and self.tool_call_count >= self.max_tool_calls_per_turn
+        ):
+            if not self.loop_broken:
+                self.loop_broken = True
+                self.loop_break_reason = (
+                    f"tool call ceiling exceeded ({self.max_tool_calls_per_turn} in one response)"
+                )
+            return "", []
         out = self.start_message()
         out.extend(self.close_active_block())
         tid = tool_id or f"toolu_{uuid.uuid4().hex[:20]}"
         idx = self.next_index
         self.next_index += 1
+        self.tool_call_count += 1
         self.active_index = idx
         self.active_type = "tool_use"
         self.used_tool = True
@@ -187,7 +235,11 @@ class AnthropicStreamEmitter:
         ]
 
     def emit_tool_use_complete(self, name: str, tool_input: dict[str, Any], tool_id: Optional[str] = None) -> list[str]:
-        _, out = self.start_tool_use(name, tool_id=tool_id)
+        if not self.record_tool_signature(name, tool_input):
+            return []
+        tid, out = self.start_tool_use(name, tool_id=tool_id)
+        if not tid:
+            return []
         out.extend(self.emit_tool_json_delta(json.dumps(tool_input, ensure_ascii=False)))
         out.extend(self.close_active_block())
         return out

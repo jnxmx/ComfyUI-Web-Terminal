@@ -64,6 +64,8 @@ config_mod = sys.modules["web_terminal_pkg.config"]
 tunnel_mod = sys.modules["web_terminal_pkg.pod_agent_tunnel"]
 sse_mod = sys.modules["web_terminal_pkg.llm_providers.anthropic_sse"]
 agy_mod = sys.modules["web_terminal_pkg.llm_providers.agy_cli"]
+codex_mod = sys.modules["web_terminal_pkg.llm_providers.codex_oauth"]
+local_openai_mod = sys.modules["web_terminal_pkg.llm_providers.local_openai"]
 opencode_mod = sys.modules["web_terminal_pkg.llm_providers.opencode_cli"]
 router_mod = sys.modules["web_terminal_pkg.llm_providers.router"]
 standalone_mod = sys.modules["web_terminal_pkg.standalone_agent"]
@@ -1395,6 +1397,177 @@ class TestMITMRegistryPassthrough(unittest.IsolatedAsyncioTestCase):
                     ("api.comfy.org", "GET", "/nodes/missing"),
                 ],
             )
+
+
+class TestToolCallLoopBreaker(unittest.IsolatedAsyncioTestCase):
+    def test_emitter_allows_distinct_calls_and_breaks_duplicates_and_ceiling(self):
+        # 1. 15 distinct show_node calls pass cleanly
+        em_ok = sse_mod.AnthropicStreamEmitter(model="test")
+        for i in range(15):
+            evs = em_ok.emit_tool_use_complete("show_node", {"class_name": f"Node_{i}"})
+            self.assertTrue(any("content_block_start" in e for e in evs))
+        self.assertFalse(em_ok.loop_broken)
+        self.assertEqual(em_ok.tool_call_count, 15)
+
+        # 2. 3 identical calls pass; 4th (even with reordered keys) breaks loop and suppresses subsequent output
+        em_dup = sse_mod.AnthropicStreamEmitter(model="test")
+        for _ in range(3):
+            evs = em_dup.emit_tool_use_complete("show_node", {"a": 1, "b": 2})
+            self.assertTrue(any("content_block_start" in e for e in evs))
+        self.assertFalse(em_dup.loop_broken)
+
+        evs4 = em_dup.emit_tool_use_complete("show_node", {"b": 2, "a": 1})
+        self.assertEqual(evs4, [])
+        self.assertTrue(em_dup.loop_broken)
+        self.assertIn("show_node", em_dup.loop_break_reason or "")
+        self.assertEqual(em_dup.emit_text_delta("ignored after loop break"), [])
+        self.assertEqual(em_dup.emit_tool_use_complete("other_tool", {"x": 1}), [])
+
+        fin = "".join(em_dup.finish())
+        self.assertIn('"stop_reason": "tool_use"', fin)
+        self.assertIn("event: message_stop", fin)
+
+        # 3. Total ceiling trips on the 65th distinct call
+        em_ceil = sse_mod.AnthropicStreamEmitter(model="test")
+        for i in range(64):
+            evs = em_ceil.emit_tool_use_complete("show_node", {"idx": i})
+            self.assertTrue(any("content_block_start" in e for e in evs))
+        self.assertFalse(em_ceil.loop_broken)
+        evs65 = em_ceil.emit_tool_use_complete("show_node", {"idx": 64})
+        self.assertEqual(evs65, [])
+        self.assertTrue(em_ceil.loop_broken)
+        self.assertIn("ceiling", em_ceil.loop_break_reason or "")
+        self.assertIn("event: message_stop", "".join(em_ceil.finish()))
+
+    async def test_agy_acp_cancels_and_evicts_session_on_tool_call_loop(self):
+        class _FakeLoopClient:
+            def __init__(self):
+                self._workdir = None
+                self.queues: dict[str, asyncio.Queue] = {}
+                self.notifications: list[tuple[str, dict]] = []
+                self.prompt_cancelled = False
+
+            def register_turn_queue(self, session_id: str) -> asyncio.Queue:
+                q: asyncio.Queue = asyncio.Queue()
+                self.queues[session_id] = q
+                return q
+
+            def unregister_turn_queue(self, session_id: str) -> None:
+                self.queues.pop(session_id, None)
+
+            async def notify(self, method: str, params: dict) -> None:
+                self.notifications.append((method, params))
+
+            async def request(self, method: str, params: dict, timeout: float = 30.0):
+                if method == "session/new":
+                    return {"sessionId": "sess-loop-1", "models": {"availableModels": []}}
+                if method == "session/set_model":
+                    return {}
+                if method == "session/prompt":
+                    sid = params["sessionId"]
+                    q = self.queues[sid]
+                    repeated = (
+                        '<comfy_tool_call>{"name":"show_node","input":{"class_name":"TARAH3FitVideo"}}</comfy_tool_call>'
+                    )
+                    for _ in range(20):
+                        q.put_nowait(
+                            {
+                                "update": {
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {"type": "text", "text": repeated},
+                                }
+                            }
+                        )
+                    try:
+                        await asyncio.sleep(30.0)
+                    except asyncio.CancelledError:
+                        self.prompt_cancelled = True
+                        raise
+                return {}
+
+        mgr = agy_mod._AgyAcpManager()
+        fake = _FakeLoopClient()
+        with (
+            mock.patch.object(mgr, "_ensure_client", new=mock.AsyncMock(return_value=fake)),
+            mock.patch.object(mgr, "_apply_model_and_effort", new=mock.AsyncMock(return_value=None)),
+        ):
+            body = {"messages": [{"role": "user", "content": "fix workflow"}]}
+            events = [
+                ev
+                async for ev in mgr.stream_turn(body, exe="/usr/bin/agy", model="gemini-helium-high", reasoning="high")
+            ]
+
+        joined = "".join(events)
+        self.assertEqual(joined.count('"type": "tool_use"'), 3)
+        self.assertIn('"stop_reason": "tool_use"', joined)
+        self.assertIn("event: message_stop", joined)
+        self.assertTrue(fake.prompt_cancelled)
+        self.assertIn(("session/cancel", {"sessionId": "sess-loop-1"}), fake.notifications)
+        self.assertNotIn("sess-loop-1", mgr._sessions)
+
+    async def test_codex_and_local_openai_sse_stop_on_repeated_tool_calls(self):
+        # Codex Responses SSE stream with 6 identical function_call items
+        codex_lines: list[bytes] = []
+        for i in range(6):
+            added = {
+                "type": "response.output_item.added",
+                "item": {"id": f"fc_{i}", "call_id": f"call_{i}", "type": "function_call", "name": "show_node"},
+            }
+            delta = {"type": "response.function_call_arguments.delta", "delta": '{"class_name":"Foo"}'}
+            done = {
+                "type": "response.output_item.done",
+                "item": {
+                    "id": f"fc_{i}",
+                    "call_id": f"call_{i}",
+                    "type": "function_call",
+                    "name": "show_node",
+                    "arguments": '{"class_name":"Foo"}',
+                },
+            }
+            for obj in (added, delta, done):
+                codex_lines.append(f"data: {json.dumps(obj)}\n\n".encode("utf-8"))
+
+        async def _iter_codex():
+            for chunk in codex_lines:
+                for ln in chunk.splitlines(keepends=True):
+                    yield ln
+
+        codex_out = "".join([ev async for ev in codex_mod.translate_codex_sse_lines(_iter_codex(), model="gpt-5.5")])
+        self.assertEqual(codex_out.count('"type": "tool_use"'), 4)  # 4th is detected on item.done
+        self.assertIn('"stop_reason": "tool_use"', codex_out)
+        self.assertIn("event: message_stop", codex_out)
+
+        # OpenAI /v1/chat/completions SSE stream with 8 identical tool calls
+        oai_lines: list[bytes] = []
+        for i in range(8):
+            chunk = {
+                "choices": [
+                    {
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": i,
+                                    "id": f"call_{i}",
+                                    "function": {"name": "show_node", "arguments": '{"class_name":"Foo"}'},
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+            oai_lines.append(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+        oai_lines.append(b"data: [DONE]\n\n")
+
+        async def _iter_oai():
+            for ln in oai_lines:
+                yield ln
+
+        oai_out = "".join(
+            [ev async for ev in local_openai_mod.translate_openai_sse_lines(_iter_oai(), model="qwen3")]
+        )
+        self.assertEqual(oai_out.count('"type": "tool_use"'), 3)
+        self.assertIn('"stop_reason": "tool_use"', oai_out)
+        self.assertIn("event: message_stop", oai_out)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import urllib.request
 import uuid
 from typing import Any, AsyncIterator, Optional
@@ -10,6 +11,8 @@ from typing import Any, AsyncIterator, Optional
 import aiohttp
 
 from .anthropic_sse import AnthropicStreamEmitter, extract_system_text
+
+logger = logging.getLogger("ComfyUI-Web-Terminal.local_openai")
 
 OLLAMA_BASE = "http://127.0.0.1:11434"
 LMSTUDIO_BASE = "http://127.0.0.1:1234"
@@ -282,6 +285,12 @@ async def translate_openai_sse_lines(
                 active_tool_slots[idx] = (tid, str(fn["name"]), buf)
             if fn.get("arguments"):
                 active_tool_slots[idx][2].append(str(fn["arguments"]))
+        if emitter.max_tool_calls_per_turn > 0 and len(active_tool_slots) > emitter.max_tool_calls_per_turn:
+            logger.warning(
+                "Aborting OpenAI-compatible SSE stream due to tool-call ceiling (%d)",
+                emitter.max_tool_calls_per_turn,
+            )
+            break
 
     for idx in sorted(active_tool_slots):
         tid, name, args_parts = active_tool_slots[idx]
@@ -294,6 +303,9 @@ async def translate_openai_sse_lines(
             parsed = {}
         for ev in emitter.emit_tool_use_complete(name, parsed, tool_id=tid):
             yield ev
+        if emitter.loop_broken:
+            logger.warning("Stopping OpenAI-compatible turn due to tool-call loop: %s", emitter.loop_break_reason)
+            break
 
     for ev in emitter.finish():
         yield ev

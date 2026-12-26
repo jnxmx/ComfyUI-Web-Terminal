@@ -820,41 +820,65 @@ class _AgyAcpManager:
                                 for ev in _emit_block(blk):
                                     emitted_any = True
                                     yield ev
+                                if emitter.loop_broken:
+                                    break
+                            if emitter.loop_broken:
+                                break
                 else:
                     wait_get.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await wait_get
 
-            # Propagate prompt error if failed
-            await prompt_task
+            if not emitter.loop_broken:
+                # Propagate prompt error if failed
+                await prompt_task
 
-            # Drain any trailing buffered updates arrived before prompt response
-            while not queue.empty():
-                item = queue.get_nowait()
-                if item.get("_eof"):
-                    continue
-                upd = item.get("update")
-                if isinstance(upd, dict) and upd.get("sessionUpdate") == "agent_message_chunk":
-                    content = upd.get("content")
-                    if isinstance(content, dict) and content.get("type") == "text":
-                        chunk_txt = str(content.get("text") or "")
-                        for blk in splitter.feed(chunk_txt):
-                            for ev in _emit_block(blk):
-                                emitted_any = True
-                                yield ev
+                # Drain any trailing buffered updates arrived before prompt response
+                while not queue.empty() and not emitter.loop_broken:
+                    item = queue.get_nowait()
+                    if item.get("_eof"):
+                        continue
+                    upd = item.get("update")
+                    if isinstance(upd, dict) and upd.get("sessionUpdate") == "agent_message_chunk":
+                        content = upd.get("content")
+                        if isinstance(content, dict) and content.get("type") == "text":
+                            chunk_txt = str(content.get("text") or "")
+                            for blk in splitter.feed(chunk_txt):
+                                for ev in _emit_block(blk):
+                                    emitted_any = True
+                                    yield ev
+                                if emitter.loop_broken:
+                                    break
 
-            for blk in splitter.flush():
-                for ev in _emit_block(blk):
+                if not emitter.loop_broken:
+                    for blk in splitter.flush():
+                        for ev in _emit_block(blk):
+                            emitted_any = True
+                            yield ev
+                        if emitter.loop_broken:
+                            break
+
+            if emitter.loop_broken:
+                logger.warning("Aborting agy ACP turn due to tool-call loop: %s", emitter.loop_break_reason)
+                sess.dirty = True
+                self._sessions.pop(sess.session_id, None)
+                with contextlib.suppress(Exception):
+                    await client.notify("session/cancel", {"sessionId": sess.session_id})
+                if prompt_task is not None and not prompt_task.done():
+                    prompt_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                        await asyncio.wait_for(prompt_task, timeout=2.0)
+                for ev in emitter.finish():
+                    emitted_any = True
+                    yield ev
+            else:
+                for ev in emitter.finish():
                     emitted_any = True
                     yield ev
 
-            for ev in emitter.finish():
-                emitted_any = True
-                yield ev
-
-            sess.prefix_hashes = list(msg_hashes)
-            sess.prefix_skeletons = list(msg_skeletons)
-            sess.last_used = time.monotonic()
+                sess.prefix_hashes = list(msg_hashes)
+                sess.prefix_skeletons = list(msg_skeletons)
+                sess.last_used = time.monotonic()
         except (asyncio.CancelledError, GeneratorExit):
             sess.dirty = True
             self._sessions.pop(sess.session_id, None)
@@ -981,6 +1005,9 @@ async def _stream_agy_print_turn(
         else:
             for ev in emitter.emit_text_delta(block["text"]):
                 yield ev
+        if emitter.loop_broken:
+            logger.warning("Stopping agy oneshot turn due to tool-call loop: %s", emitter.loop_break_reason)
+            break
 
     for ev in emitter.finish():
         yield ev

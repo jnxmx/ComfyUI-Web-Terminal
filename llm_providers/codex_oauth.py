@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import tempfile
 import time
@@ -16,6 +17,8 @@ import aiohttp
 
 from .anthropic_sse import AnthropicStreamEmitter, extract_system_text
 from .local_openai import is_reasoning_param_error
+
+logger = logging.getLogger("ComfyUI-Web-Terminal.codex_oauth")
 
 OPENAI_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 OPENAI_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -361,10 +364,12 @@ async def translate_codex_sse_lines(
         yield ev
 
     active_fn_item_id: Optional[str] = None
+    active_fn_name: str = ""
+    active_fn_args_parts: list[str] = []
     event_data_lines: list[str] = []
 
     def _process_event(data_str: str) -> list[str]:
-        nonlocal active_fn_item_id
+        nonlocal active_fn_item_id, active_fn_name, active_fn_args_parts
         if not data_str or data_str == "[DONE]":
             return []
         try:
@@ -380,19 +385,39 @@ async def translate_codex_sse_lines(
             if item.get("type") == "function_call":
                 call_id = str(item.get("call_id") or item.get("id") or f"toolu_{uuid.uuid4().hex[:16]}")
                 name = str(item.get("name") or "")
-                _, started_ev = emitter.start_tool_use(name, tool_id=call_id)
-                out.extend(started_ev)
-                active_fn_item_id = str(item.get("id") or call_id)
+                tid, started_ev = emitter.start_tool_use(name, tool_id=call_id)
+                if tid:
+                    out.extend(started_ev)
+                    active_fn_item_id = str(item.get("id") or call_id)
+                    active_fn_name = name
+                    active_fn_args_parts = []
+                else:
+                    active_fn_item_id = None
+                    active_fn_name = ""
+                    active_fn_args_parts = []
         elif etype == "response.function_call_arguments.delta":
             delta = str(ev.get("delta") or "")
             if delta and emitter.active_type == "tool_use":
+                active_fn_args_parts.append(delta)
                 out.extend(emitter.emit_tool_json_delta(delta))
         elif etype == "response.output_item.done":
             item = ev.get("item") or {}
-            if item.get("type") == "function_call" and emitter.active_type == "tool_use":
-                if emitter.next_index > 0:
+            if item.get("type") == "function_call":
+                if emitter.active_type == "tool_use" and emitter.next_index > 0:
                     out.extend(emitter.close_active_block())
+                raw_args = (
+                    item.get("arguments")
+                    if isinstance(item.get("arguments"), str)
+                    else "".join(active_fn_args_parts)
+                )
+                try:
+                    parsed_args: Any = json.loads(raw_args) if raw_args else {}
+                except Exception:
+                    parsed_args = raw_args
+                emitter.record_tool_signature(str(item.get("name") or active_fn_name), parsed_args)
                 active_fn_item_id = None
+                active_fn_name = ""
+                active_fn_args_parts = []
             elif item.get("type") == "message" and emitter.active_type == "text":
                 out.extend(emitter.close_active_block())
         elif etype == "response.failed":
@@ -408,13 +433,18 @@ async def translate_codex_sse_lines(
                 for chunk in _process_event("\n".join(event_data_lines)):
                     yield chunk
                 event_data_lines.clear()
+                if emitter.loop_broken:
+                    logger.warning("Aborting Codex SSE stream due to tool-call loop: %s", emitter.loop_break_reason)
+                    break
             continue
         if line.startswith("data:"):
             event_data_lines.append(line[5:].lstrip())
 
-    if event_data_lines:
+    if event_data_lines and not emitter.loop_broken:
         for chunk in _process_event("\n".join(event_data_lines)):
             yield chunk
+        if emitter.loop_broken:
+            logger.warning("Aborting Codex SSE stream due to tool-call loop: %s", emitter.loop_break_reason)
 
     for ev in emitter.finish():
         yield ev

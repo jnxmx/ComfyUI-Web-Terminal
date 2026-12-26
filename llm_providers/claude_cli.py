@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import shutil
 import subprocess
 import tempfile
@@ -20,6 +21,8 @@ from .anthropic_sse import (
     extract_acp_image_blocks,
     parse_cli_tool_calls,
 )
+
+logger = logging.getLogger("ComfyUI-Web-Terminal.claude_cli")
 
 DEFAULT_CLAUDE_MODELS: list[dict[str, str]] = [
     {"id": "opus", "label": "Claude Opus (Latest)"},
@@ -493,6 +496,9 @@ async def stream_claude_turn(
         else:
             for ev in emitter.emit_text_delta(block["text"]):
                 yield ev
+        if emitter.loop_broken:
+            logger.warning("Stopping Claude CLI turn due to tool-call loop: %s", emitter.loop_break_reason)
+            break
 
     for ev in emitter.finish():
         yield ev
