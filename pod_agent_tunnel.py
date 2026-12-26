@@ -47,6 +47,26 @@ _FORWARDED_HEADER_KEYS = frozenset(
 )
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 _INTERCEPTED_CLOUD_HOSTS = frozenset({"cloud.comfy.org", "api.comfy.org"})
+_REGISTRY_PASSTHROUGH_PREFIXES = ("/nodes", "/publishers", "/comfy-nodes", "/bulk/nodes")
+_REGISTRY_SKIP_REQ_HEADERS = frozenset(
+    {
+        "host",
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "accept-encoding",
+    }
+)
+
+
+def _is_registry_passthrough_path(path: str) -> bool:
+    return any(path == p or path.startswith(p + "/") for p in _REGISTRY_PASSTHROUGH_PREFIXES)
 _TRUSTED_V4_NETS = (
     ipaddress.ip_network("127.0.0.0/8"),     # loopback
     ipaddress.ip_network("10.0.0.0/8"),      # RFC1918
@@ -361,6 +381,59 @@ def _ensure_windows_ca_trusted(ca_pem: Path) -> bool:
         thumb,
         err_msg[:200],
         ca_pem,
+    )
+    return False
+
+
+def _ensure_macos_ca_trusted(ca_pem: Path, leaf_pem: Optional[Path] = None) -> bool:
+    """Ensure the persistent MITM CA is trusted in the macOS login keychain for Go crypto/x509."""
+    if sys.platform != "darwin" or not ca_pem.is_file():
+        return True
+    verify_target = leaf_pem if (leaf_pem is not None and leaf_pem.is_file()) else ca_pem
+    try:
+        probe = subprocess.run(
+            ["security", "verify-cert", "-c", str(verify_target), "-p", "ssl"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if probe.returncode == 0:
+            return True
+    except Exception:
+        pass
+
+    if os.environ.get("RP_SKIP_MACOS_KEYCHAIN_PROMPT", "").strip().lower() in ("1", "true", "yes"):
+        return False
+    try:
+        if str(ca_pem.resolve()).startswith(str(Path(tempfile.gettempdir()).resolve())):
+            return False
+    except Exception:
+        pass
+
+    keychain = Path.home() / "Library" / "Keychains" / "login.keychain-db"
+    if not keychain.is_file():
+        legacy_keychain = Path.home() / "Library" / "Keychains" / "login.keychain"
+        if legacy_keychain.is_file():
+            keychain = legacy_keychain
+    manual_cmd = f'security add-trusted-cert -r trustRoot -p ssl -k ~/Library/Keychains/login.keychain-db "{ca_pem}"'
+    try:
+        res = subprocess.run(
+            ["security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl", "-k", str(keychain), str(ca_pem)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if res.returncode == 0:
+            logger.info("Installed MITM CA into macOS login keychain.")
+            return True
+        err_msg = (res.stderr or res.stdout or "").strip()
+    except Exception as exc:
+        err_msg = str(exc)
+
+    logger.warning(
+        "MITM CA is not trusted in macOS login keychain (%s). Run once in Terminal: %s",
+        err_msg[:200],
+        manual_cmd,
     )
     return False
 
@@ -697,6 +770,52 @@ def _fetch_upstream_user_profile(
     return None
 
 
+def _forward_upstream_registry_request(
+    target_host: str,
+    method: str,
+    path_qs: str,
+    headers: dict[str, str],
+    body: bytes,
+) -> tuple[int, str, str, bytes]:
+    """Forward public Comfy Node Registry requests upstream, bypassing local HTTP(S)_PROXY."""
+    url = f"https://{target_host}{path_qs}"
+    fwd_headers: dict[str, str] = {}
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl in _REGISTRY_SKIP_REQ_HEADERS:
+            continue
+        if kl == "x-api-key" and v.strip() == GUEST_OFFLINE_API_KEY:
+            continue
+        fwd_headers[k] = v
+    if not any(k.lower() == "user-agent" for k in fwd_headers):
+        fwd_headers["User-Agent"] = "RunPod-Desktop-MITM/1.0"
+    data = body if (body and method not in ("GET", "HEAD")) else None
+    req = urllib.request.Request(url, data=data, headers=fwd_headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=15.0) as resp:
+            status = int(getattr(resp, "status", 200))
+            reason = str(getattr(resp, "reason", "OK") or "OK")
+            ctype = resp.headers.get("Content-Type") or "application/json"
+            return status, reason, ctype, resp.read()
+    except urllib.error.HTTPError as exc:
+        err_body = b""
+        try:
+            err_body = exc.read()
+        except Exception:
+            pass
+        ctype = (exc.headers.get("Content-Type") if exc.headers else None) or "application/json"
+        return int(exc.code), str(exc.reason or "Error"), ctype, err_body
+    except Exception as exc:
+        logger.warning("Upstream registry request failed (%s %s%s): %s", method, target_host, path_qs, exc)
+        return (
+            502,
+            "Bad Gateway",
+            "application/json",
+            json.dumps({"error": f"Upstream registry request failed: {exc}"}).encode("utf-8"),
+        )
+
+
 def _extract_profile_id(profile: Optional[dict[str, Any]]) -> str:
     if not isinstance(profile, dict):
         return ""
@@ -751,6 +870,9 @@ class CloudMITMProxy:
         *,
         user_profile: Optional[dict[str, Any]] = None,
         upstream_user_fetcher: Optional[Callable[[str, dict[str, str]], Optional[dict[str, Any]]]] = None,
+        upstream_registry_fetcher: Optional[
+            Callable[[str, str, str, dict[str, str], bytes], tuple[int, str, str, bytes]]
+        ] = None,
         agent_dir: Optional[Path] = None,
     ) -> None:
         self.hub = hub
@@ -764,6 +886,7 @@ class CloudMITMProxy:
             "workspace_id": "w-cloud-agent",
         }
         self._upstream_user_fetcher = upstream_user_fetcher
+        self._upstream_registry_fetcher = upstream_registry_fetcher
         self._agent_dir = agent_dir
         self.ca_pem, self.leaf_pem, self.leaf_key = generate_ephemeral_certs(cert_dir)
         self.ca_bundle_pem = _build_ca_bundle(self.ca_pem, cert_dir)
@@ -795,6 +918,8 @@ class CloudMITMProxy:
             return self.port
         if os.name == "nt":
             _ensure_windows_ca_trusted(self.ca_pem)
+        elif sys.platform == "darwin":
+            _ensure_macos_ca_trusted(self.ca_pem, self.leaf_pem)
         self._ready.clear()
         self._start_error = None
         self._thread = threading.Thread(target=self._run_loop, name="rp-cloud-mitm", daemon=True)
@@ -1168,6 +1293,30 @@ class CloudMITMProxy:
                 return selected
             return self.user_profile
 
+    async def _handle_registry_passthrough(
+        self,
+        writer: asyncio.StreamWriter,
+        target_host: str,
+        method: str,
+        path_qs: str,
+        headers: dict[str, str],
+        body: bytes,
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        fetcher = self._upstream_registry_fetcher or _forward_upstream_registry_request
+        status, reason, content_type, resp_body = await loop.run_in_executor(
+            None, fetcher, target_host, method, path_qs, headers, body
+        )
+        head = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: {content_type}\r\n"
+            f"Content-Length: {len(resp_body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("latin-1", errors="replace")
+        writer.write(head + resp_body)
+        await writer.drain()
+        return True
+
     async def _dispatch_cloud_http(
         self,
         writer: asyncio.StreamWriter,
@@ -1235,6 +1384,9 @@ class CloudMITMProxy:
                 },
                 False,
             )
+
+        if target_host == "api.comfy.org" and _is_registry_passthrough_path(path):
+            return await self._handle_registry_passthrough(writer, target_host, method, path_qs, headers, body)
 
         # Telemetry / OTLP / other non-critical cloud endpoints
         return await self._write_json(writer, 200, "OK", {}, False)
@@ -1939,7 +2091,7 @@ class PodAgentTunnelManager:
         self.agent_dir = agent_dir or _default_agent_dir()
         if cert_dir is not None:
             self.cert_dir = cert_dir
-        elif os.name == "nt":
+        elif os.name == "nt" or sys.platform == "darwin":
             self.cert_dir = self.agent_dir / "mitm_ca"
         else:
             self.cert_dir = Path(tempfile.gettempdir()) / f"rp_agent_certs_{os.getpid()}"

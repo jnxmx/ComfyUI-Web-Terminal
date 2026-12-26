@@ -301,6 +301,66 @@ class StandaloneAgentTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 mitm.stop()
 
+    def test_macos_persistent_cert_dir_and_ca_trust_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            with mock.patch.object(tunnel_mod.os, "name", "posix"), mock.patch.object(
+                tunnel_mod.sys, "platform", "darwin"
+            ):
+                mgr = tunnel_mod.PodAgentTunnelManager(agent_dir=tmp_path / "agent", local_port=8000)
+                self.assertEqual(mgr.cert_dir, tmp_path / "agent" / "mitm_ca")
+
+            # 1) Already trusted -> verify-cert returns 0, add-trusted-cert not called
+            ca_tmp = tmp_path / "ca.pem"
+            leaf_tmp = tmp_path / "leaf.pem"
+            ca_tmp.write_text("CA", encoding="utf-8")
+            leaf_tmp.write_text("LEAF", encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def _fake_verify_ok(cmd, **_kwargs):
+                calls.append(list(cmd))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(tunnel_mod.sys, "platform", "darwin"), mock.patch.object(
+                tunnel_mod.subprocess, "run", side_effect=_fake_verify_ok
+            ):
+                self.assertTrue(tunnel_mod._ensure_macos_ca_trusted(ca_tmp, leaf_tmp))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][:2], ["security", "verify-cert"])
+
+            # 2) Untrusted inside temp dir -> skips add-trusted-cert prompt
+            calls.clear()
+
+            def _fake_verify_fail(cmd, **_kwargs):
+                calls.append(list(cmd))
+                if cmd[1] == "verify-cert":
+                    return mock.Mock(returncode=1, stdout="", stderr="untrusted")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(tunnel_mod.sys, "platform", "darwin"), mock.patch.dict(
+                os.environ, {"RP_SKIP_MACOS_KEYCHAIN_PROMPT": ""}, clear=False
+            ), mock.patch.object(tunnel_mod.subprocess, "run", side_effect=_fake_verify_fail):
+                self.assertFalse(tunnel_mod._ensure_macos_ca_trusted(ca_tmp, leaf_tmp))
+            self.assertEqual(len(calls), 1)
+
+            # 3) Untrusted outside temp dir -> invokes add-trusted-cert
+            calls.clear()
+            orig_resolve = Path.resolve
+
+            def _fake_resolve(self_path: Path, *args, **kwargs):
+                if self_path == ca_tmp:
+                    return Path("/Users/example/ComfyUI/user/__agent/mitm_ca/ca.pem")
+                return orig_resolve(self_path, *args, **kwargs)
+
+            with mock.patch.object(tunnel_mod.sys, "platform", "darwin"), mock.patch.dict(
+                os.environ, {"RP_SKIP_MACOS_KEYCHAIN_PROMPT": ""}, clear=False
+            ), mock.patch.object(Path, "resolve", _fake_resolve), mock.patch.object(
+                tunnel_mod.subprocess, "run", side_effect=_fake_verify_fail
+            ):
+                self.assertTrue(tunnel_mod._ensure_macos_ca_trusted(ca_tmp, leaf_tmp))
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(calls[1][:6], ["security", "add-trusted-cert", "-r", "trustRoot", "-p", "ssl"])
+
     async def test_standalone_setup_disabled_by_default_and_works_when_enabled(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -1265,6 +1325,76 @@ class TestSubprocessEnvScrubbing(unittest.TestCase):
             env = sse_mod.build_clean_subprocess_env()
             self.assertNotIn("AG_LS_PROXY", env)
             self.assertNotIn("ANTHROPIC_API_KEY", env)
+
+
+class TestMITMRegistryPassthrough(unittest.IsolatedAsyncioTestCase):
+    async def test_api_comfy_org_registry_paths_pass_through(self):
+        class _FakeWriter:
+            def __init__(self):
+                self.buf = bytearray()
+
+            def write(self, data: bytes) -> None:
+                self.buf.extend(data)
+
+            async def drain(self) -> None:
+                return None
+
+        calls: list[tuple[str, str, str]] = []
+
+        def _fake_registry_fetcher(host: str, method: str, path_qs: str, _hdrs: dict, _body: bytes):
+            calls.append((host, method, path_qs))
+            if path_qs.startswith("/nodes/missing"):
+                return 404, "Not Found", "application/json", b'{"message":"Pack not found"}'
+            return 200, "OK", "application/json", b'{"nodes":[{"id":"demo"}]}'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            hub = tunnel_mod.TunnelHub()
+            proxy = tunnel_mod.CloudMITMProxy(
+                hub,
+                Path(tmp) / "certs",
+                upstream_registry_fetcher=_fake_registry_fetcher,
+            )
+
+            # 1. GET /nodes?limit=1 -> forwarded upstream (200)
+            w1 = _FakeWriter()
+            closed1 = await proxy._dispatch_cloud_http(
+                w1, "api.comfy.org", "GET", "/nodes?limit=1", {}, b"", True
+            )
+            self.assertTrue(closed1)
+            self.assertIn(b"HTTP/1.1 200 OK\r\n", w1.buf)
+            self.assertIn(b'{"nodes":[{"id":"demo"}]}', w1.buf)
+
+            # 2. GET /nodes/missing -> real 404 forwarded upstream
+            w2 = _FakeWriter()
+            await proxy._dispatch_cloud_http(
+                w2, "api.comfy.org", "GET", "/nodes/missing", {}, b"", True
+            )
+            self.assertIn(b"HTTP/1.1 404 Not Found\r\n", w2.buf)
+            self.assertIn(b"Pack not found", w2.buf)
+
+            # 3. GET /api/user -> still returns resolved user profile without calling registry fetcher
+            w3 = _FakeWriter()
+            await proxy._dispatch_cloud_http(
+                w3, "api.comfy.org", "GET", "/api/user", {}, b"", True
+            )
+            self.assertIn(b"HTTP/1.1 200 OK\r\n", w3.buf)
+            self.assertIn(b'"local-user"', w3.buf)
+
+            # 4. POST /telemetry -> still returns {} without calling registry fetcher
+            w4 = _FakeWriter()
+            await proxy._dispatch_cloud_http(
+                w4, "api.comfy.org", "POST", "/telemetry", {}, b"{}", True
+            )
+            self.assertIn(b"HTTP/1.1 200 OK\r\n", w4.buf)
+            self.assertTrue(bytes(w4.buf).endswith(b"\r\n\r\n{}"))
+
+            self.assertEqual(
+                calls,
+                [
+                    ("api.comfy.org", "GET", "/nodes?limit=1"),
+                    ("api.comfy.org", "GET", "/nodes/missing"),
+                ],
+            )
 
 
 if __name__ == "__main__":

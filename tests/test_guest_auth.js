@@ -486,6 +486,56 @@ async function testInsecureContextCryptoPolyfill() {
   assert.strictEqual(hNative.window.crypto.randomUUID, nativeRandomUUID, "must not override native randomUUID");
 }
 
+async function testComfyRegistryEndpointsPassThrough() {
+  // 1. Guest mode: api.comfy.org Registry paths pass straight through (never fake user profile)
+  const sampleRegistryPayload = { nodes: [{ id: "comfyui-videohelpersuite" }], total: 1 };
+  const hGuest = makeHarness({
+    fetchHandler: async (url, _init, MockResponse) =>
+      new MockResponse(JSON.stringify(sampleRegistryPayload), { status: 200 })
+  });
+  assert.strictEqual(hGuest.store.comfy_api_key, "rp_guest_offline_key");
+
+  const rNodes = await hGuest.window.fetch("https://api.comfy.org/nodes?limit=64&page=1");
+  assert.strictEqual(rNodes.status, 200);
+  const nodesData = await rNodes.json();
+  assert.deepStrictEqual(nodesData, sampleRegistryPayload);
+  assert.strictEqual(hGuest.origFetchCalls.length, 1);
+  assert.strictEqual(hGuest.origFetchCalls[0].url, "https://api.comfy.org/nodes?limit=64&page=1");
+
+  // XHR to Registry goes directly to origSend without touching origFetch
+  const xVersions = await hGuest.runXhr("GET", "https://api.comfy.org/nodes/comfyui-videohelpersuite/versions");
+  assert.strictEqual(xVersions.status, 200);
+  assert.strictEqual(JSON.parse(xVersions.responseText).real, true);
+  assert.strictEqual(hGuest.origSendCalls.length, 1);
+  assert.strictEqual(hGuest.origFetchCalls.length, 1);
+
+  // /publishers/*/members must NOT be misclassified as workspace members
+  const rPubMembers = await hGuest.window.fetch("https://api.comfy.org/publishers/comfy/members");
+  assert.strictEqual(rPubMembers.status, 200);
+  assert.deepStrictEqual(await rPubMembers.json(), sampleRegistryPayload);
+  assert.strictEqual(hGuest.origFetchCalls.length, 2);
+
+  // Explicit auth/workspace endpoints remain stubbed without hitting origFetch
+  const rWsMembers = await hGuest.window.fetch("https://cloud.comfy.org/workspaces/w1/members");
+  assert.deepStrictEqual((await rWsMembers.json()).members, []);
+  const rUser = await hGuest.window.fetch("https://api.comfy.org/api/user");
+  assert.strictEqual((await rUser.json()).id, "guest-local-user");
+  assert.strictEqual(hGuest.origFetchCalls.length, 2);
+
+  // 2. Real API key mode: 404/500 from Registry must NOT be replaced with 200 user-profile fallback
+  for (const errStatus of [404, 500]) {
+    const hReal = makeHarness({
+      initialApiKey: "comfyui-test-key",
+      fetchHandler: async (_url, _init, MockResponse) =>
+        new MockResponse(JSON.stringify({ message: "Registry error" }), { status: errStatus })
+    });
+    const rErr = await hReal.window.fetch("https://api.comfy.org/nodes/missing");
+    assert.strictEqual(rErr.status, errStatus, `expected real ${errStatus} for Registry fetch`);
+    assert.strictEqual((await rErr.json()).message, "Registry error");
+    assert.strictEqual(hReal.origFetchCalls.length, 1);
+  }
+}
+
 (async () => {
   await testGuestModeStubsFetchAndXhr();
   await testRealApiKeyXhrFallbackOnCorsNetworkAndHttpErrors();
@@ -493,7 +543,8 @@ async function testInsecureContextCryptoPolyfill() {
   await testDisabledModeNeverStubsOrFallsBack();
   await testNativePassthroughCloudProxyOnRemoteOrigin();
   await testInsecureContextCryptoPolyfill();
-  console.log("test_guest_auth.js: all 6 test groups passed");
+  await testComfyRegistryEndpointsPassThrough();
+  console.log("test_guest_auth.js: all 7 test groups passed");
 })().catch((err) => {
   console.error(err);
   process.exit(1);

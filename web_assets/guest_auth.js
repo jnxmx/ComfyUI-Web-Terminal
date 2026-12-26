@@ -426,9 +426,13 @@
     var isCloudHost = !!CLOUD_HOSTS[host];
     var isSameOrigin = u.origin === window.location.origin;
     var isGlobalSettings = path === "/api/global-settings" || path.indexOf("/api/global-settings/") === 0;
-    var isWorkspaceMembers = path.length >= 8 && path.slice(-8) === "/members" && (isCloudHost || path.indexOf("/api/workspaces/") === 0);
+    var isWorkspaceMembers =
+      path.length >= 8 &&
+      path.slice(-8) === "/members" &&
+      (path.indexOf("/workspaces/") === 0 || path.indexOf("/api/workspaces/") === 0);
 
-    if (!isCloudHost && !(isSameOrigin && (STUB_PATHS[path] || isGlobalSettings || isWorkspaceMembers))) {
+    var isKnownStubPath = !!(STUB_PATHS[path] || isGlobalSettings || isWorkspaceMembers);
+    if ((!isCloudHost && !isSameOrigin) || !isKnownStubPath) {
       return null;
     }
 
@@ -527,7 +531,7 @@
     if (isGlobalSettings) {
       return CONSENT_SETTING;
     }
-    if (path === "/api/user" || isCloudHost) {
+    if (path === "/api/user") {
       return {
         id: ident.userId,
         user_id: ident.userId,
